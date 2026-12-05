@@ -8,6 +8,8 @@ import os
 import sys
 import json
 import sqlite3
+import socket
+import threading
 import time
 import shutil
 import subprocess
@@ -285,6 +287,336 @@ _MISSING_OAUTH_CREDS_REASON = (
 
 _QUOTA_CACHE: Dict[str, tuple[float, float, Dict[str, Any]]] = {}
 _QUOTA_CACHE_TTL = 30.0  # seconds
+
+# Incremental mtime+size cache for parsed conversation SQLite files (including -wal)
+_CONVO_DB_CACHE_LOCK = threading.Lock()
+_CONVO_DB_CACHE: Dict[str, tuple[tuple[int, int, int, int], list]] = {}
+
+# In-memory TTL cache for remote peer pulls (avoids hammering peers on rapid dashboard polls)
+_REMOTE_PULL_TTL = 30.0  # seconds
+_REMOTE_PEER_MEM_LOCK = threading.Lock()
+_REMOTE_PEER_MEM_CACHE: Dict[str, tuple[float, Dict[str, Any]]] = {}
+
+_STATS_FIELDS = (
+    "requests",
+    "prompt_tokens",
+    "candidate_tokens",
+    "cached_tokens",
+    "thinking_tokens",
+    "output_tokens",
+    "total_tokens",
+)
+
+
+def _empty_stats_bucket(date_str: Optional[str] = None) -> Dict[str, Any]:
+    bucket: Dict[str, Any] = {
+        "requests": 0,
+        "prompt_tokens": 0,
+        "candidate_tokens": 0,
+        "cached_tokens": 0,
+        "thinking_tokens": 0,
+        "output_tokens": 0,
+        "total_tokens": 0,
+        "models": {},
+    }
+    if date_str is not None:
+        bucket["date"] = date_str
+    return bucket
+
+
+def _add_stats_bucket(dst: Dict[str, Any], src: Optional[Dict[str, Any]]) -> None:
+    if not isinstance(src, dict):
+        return
+    for k in _STATS_FIELDS:
+        dst[k] = dst.get(k, 0) + int(src.get(k, 0) or 0)
+    src_models = src.get("models")
+    if isinstance(src_models, dict):
+        dst_models = dst.setdefault("models", {})
+        for m_k, m_v in src_models.items():
+            dst_models[m_k] = dst_models.get(m_k, 0) + int(m_v or 0)
+
+
+def _init_calendar_range(current_ts: float) -> Dict[str, Dict[str, Any]]:
+    start_dt = datetime(2026, 9, 1).date()
+    end_dt = datetime.fromtimestamp(current_ts).date()
+    calendar_days_count = max(1, (end_dt - start_dt).days + 1)
+    cal: Dict[str, Dict[str, Any]] = {}
+    for i in range(calendar_days_count):
+        d_str = (start_dt + timedelta(days=i)).strftime("%Y-%m-%d")
+        cal[d_str] = _empty_stats_bucket(date_str=d_str)
+    return cal
+
+
+def _db_file_signature(db_path: Path) -> tuple[int, int, int, int]:
+    st = db_path.stat()
+    wal_path = Path(str(db_path) + "-wal")
+    try:
+        wst = wal_path.stat()
+        wal_sig = (wst.st_mtime_ns, wst.st_size)
+    except OSError:
+        wal_sig = (0, 0)
+    return (st.st_mtime_ns, st.st_size, wal_sig[0], wal_sig[1])
+
+
+def _read_convo_db_steps(db_path: Path) -> list:
+    """Read token-bearing steps from a conversation SQLite DB with mtime+WAL caching."""
+    cache_key = str(db_path.resolve())
+    try:
+        sig = _db_file_signature(db_path)
+    except OSError:
+        return []
+
+    with _CONVO_DB_CACHE_LOCK:
+        cached = _CONVO_DB_CACHE.get(cache_key)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+
+    parsed_steps = []
+    conn = None
+    try:
+        conn = sqlite3.connect(f"file:{db_path.resolve()}?mode=ro", uri=True, timeout=5.0)
+        get_model = extract_model_resolver(conn)
+        cur = conn.cursor()
+        cur.execute("SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL ORDER BY idx ASC;")
+        for idx, raw_meta in cur.fetchall():
+            usage = parse_step_metadata(raw_meta)
+            if not usage or ("prompt_tokens" not in usage and "cached_tokens" not in usage):
+                continue
+            ts = usage.get("timestamp", 0)
+            p_tok = usage.get("prompt_tokens", 0)
+            c_tok = usage.get("candidate_tokens", 0)
+            cached_tok = usage.get("cached_tokens", 0)
+            th_tok = usage.get("thinking_tokens", 0)
+            out_tok = usage.get("output_tokens", 0)
+            tot_tok = p_tok + c_tok + cached_tok
+            m_family = get_model(idx)
+            parsed_steps.append((idx, ts, p_tok, c_tok, cached_tok, th_tok, out_tok, tot_tok, m_family))
+    except Exception:
+        # On transient lock/WAL read error, preserve last known cached steps if available
+        if cached is not None:
+            return cached[1]
+        return []
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    with _CONVO_DB_CACHE_LOCK:
+        _CONVO_DB_CACHE[cache_key] = (sig, parsed_steps)
+    return parsed_steps
+
+
+def scan_conversations_dir(
+    data_dir: Path,
+    current_ts: Optional[float] = None,
+    include_conversations: bool = True,
+    seen_cids: Optional[set] = None,
+) -> Dict[str, Any]:
+    """Scan an Antigravity data directory (CLI, Desktop, or IDE) for token usage statistics."""
+    if current_ts is None:
+        current_ts = time.time()
+
+    convos_dir = data_dir / "conversations"
+    summaries_db = data_dir / "conversation_summaries.db"
+
+    convo_titles: Dict[str, Dict[str, str]] = {}
+    if include_conversations and summaries_db.is_file():
+        try:
+            conn = sqlite3.connect(f"file:{summaries_db.resolve()}?mode=ro", uri=True, timeout=5.0)
+            cur = conn.cursor()
+            cur.execute("SELECT conversation_id, title, last_modified_time FROM conversation_summaries;")
+            for cid, title, last_mod in cur.fetchall():
+                convo_titles[cid] = {
+                    "title": title or "Untitled Conversation",
+                    "last_modified": last_mod or "",
+                }
+            conn.close()
+        except Exception:
+            pass
+
+    window_5h_threshold = current_ts - (5 * 3600)
+    window_7d_threshold = current_ts - (7 * 86400)
+
+    stats_5h = _empty_stats_bucket()
+    stats_7d = _empty_stats_bucket()
+    stats_all = _empty_stats_bucket()
+    timestamps_5h = []
+    timestamps_7d = []
+
+    daily_stats: Dict[str, Dict[str, Any]] = {}
+    for i in range(7):
+        d_str = (datetime.fromtimestamp(current_ts) - timedelta(days=6 - i)).strftime("%Y-%m-%d")
+        daily_stats[d_str] = _empty_stats_bucket()
+
+    calendar_stats = _init_calendar_range(current_ts)
+    conversations_list = []
+    conversation_count = 0
+
+    if convos_dir.is_dir():
+        for db_path in convos_dir.glob("*.db"):
+            cid = db_path.stem
+            if seen_cids is not None:
+                if cid in seen_cids:
+                    continue
+                seen_cids.add(cid)
+
+            steps = _read_convo_db_steps(db_path)
+            if not steps:
+                continue
+
+            conversation_count += 1
+            convo_reqs = 0
+            convo_prompt = 0
+            convo_candidate = 0
+            convo_cached = 0
+            convo_thinking = 0
+            convo_output = 0
+            convo_models: Dict[str, int] = {}
+            convo_steps = []
+
+            for idx, ts, p_tok, c_tok, cached_tok, th_tok, out_tok, tot_tok, m_family in steps:
+                convo_reqs += 1
+                convo_prompt += p_tok
+                convo_candidate += c_tok
+                convo_cached += cached_tok
+                convo_thinking += th_tok
+                convo_output += out_tok
+                convo_models[m_family] = convo_models.get(m_family, 0) + tot_tok
+
+                d_key = datetime.fromtimestamp(ts).strftime("%Y-%m-%d") if ts else ""
+                if include_conversations:
+                    dt_str = datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S") if ts else "-"
+                    convo_steps.append({
+                        "step_idx": idx,
+                        "timestamp": ts,
+                        "time_str": dt_str,
+                        "prompt_tokens": p_tok,
+                        "candidate_tokens": c_tok,
+                        "cached_tokens": cached_tok,
+                        "thinking_tokens": th_tok,
+                        "output_tokens": out_tok,
+                        "total_tokens": tot_tok,
+                        "model": m_family,
+                    })
+
+                stats_all["requests"] += 1
+                stats_all["prompt_tokens"] += p_tok
+                stats_all["candidate_tokens"] += c_tok
+                stats_all["cached_tokens"] += cached_tok
+                stats_all["thinking_tokens"] += th_tok
+                stats_all["output_tokens"] += out_tok
+                stats_all["total_tokens"] += tot_tok
+                stats_all["models"][m_family] = stats_all["models"].get(m_family, 0) + tot_tok
+
+                if d_key in calendar_stats:
+                    cal_day = calendar_stats[d_key]
+                    cal_day["requests"] += 1
+                    cal_day["prompt_tokens"] += p_tok
+                    cal_day["candidate_tokens"] += c_tok
+                    cal_day["cached_tokens"] += cached_tok
+                    cal_day["thinking_tokens"] += th_tok
+                    cal_day["output_tokens"] += out_tok
+                    cal_day["total_tokens"] += tot_tok
+                    cal_day["models"][m_family] = cal_day["models"].get(m_family, 0) + tot_tok
+
+                if ts >= window_7d_threshold:
+                    stats_7d["requests"] += 1
+                    stats_7d["prompt_tokens"] += p_tok
+                    stats_7d["candidate_tokens"] += c_tok
+                    stats_7d["cached_tokens"] += cached_tok
+                    stats_7d["thinking_tokens"] += th_tok
+                    stats_7d["output_tokens"] += out_tok
+                    stats_7d["total_tokens"] += tot_tok
+                    stats_7d["models"][m_family] = stats_7d["models"].get(m_family, 0) + tot_tok
+                    timestamps_7d.append(ts)
+                    if d_key in daily_stats:
+                        d_day = daily_stats[d_key]
+                        d_day["requests"] += 1
+                        d_day["prompt_tokens"] += p_tok
+                        d_day["candidate_tokens"] += c_tok
+                        d_day["cached_tokens"] += cached_tok
+                        d_day["thinking_tokens"] += th_tok
+                        d_day["output_tokens"] += out_tok
+                        d_day["total_tokens"] += tot_tok
+                        d_day["models"][m_family] = d_day["models"].get(m_family, 0) + tot_tok
+
+                if ts >= window_5h_threshold:
+                    stats_5h["requests"] += 1
+                    stats_5h["prompt_tokens"] += p_tok
+                    stats_5h["candidate_tokens"] += c_tok
+                    stats_5h["cached_tokens"] += cached_tok
+                    stats_5h["thinking_tokens"] += th_tok
+                    stats_5h["output_tokens"] += out_tok
+                    stats_5h["total_tokens"] += tot_tok
+                    stats_5h["models"][m_family] = stats_5h["models"].get(m_family, 0) + tot_tok
+                    timestamps_5h.append(ts)
+
+            if include_conversations and convo_reqs > 0:
+                meta_info = convo_titles.get(cid, {"title": f"Conversation {cid[:8]}", "last_modified": ""})
+                conversations_list.append({
+                    "id": cid,
+                    "title": meta_info["title"],
+                    "last_modified": meta_info["last_modified"],
+                    "requests": convo_reqs,
+                    "prompt_tokens": convo_prompt,
+                    "candidate_tokens": convo_candidate,
+                    "cached_tokens": convo_cached,
+                    "thinking_tokens": convo_thinking,
+                    "output_tokens": convo_output,
+                    "total_tokens": convo_prompt + convo_candidate + convo_cached,
+                    "models": convo_models,
+                    "steps": convo_steps[-20:],
+                })
+
+    conversations_list.sort(key=lambda c: c["last_modified"], reverse=True)
+
+    if timestamps_5h:
+        earliest_5h = min(timestamps_5h)
+        latest_5h = max(timestamps_5h)
+        stats_5h["earliest_ts"] = earliest_5h
+        stats_5h["latest_ts"] = latest_5h
+        stats_5h["next_reset_ts"] = earliest_5h + (5 * 3600)
+        stats_5h["full_reset_ts"] = latest_5h + (5 * 3600)
+        stats_5h["next_reset_seconds"] = max(0, int(stats_5h["next_reset_ts"] - current_ts))
+        stats_5h["full_reset_seconds"] = max(0, int(stats_5h["full_reset_ts"] - current_ts))
+    else:
+        stats_5h["earliest_ts"] = None
+        stats_5h["latest_ts"] = None
+        stats_5h["next_reset_ts"] = None
+        stats_5h["full_reset_ts"] = None
+        stats_5h["next_reset_seconds"] = 0
+        stats_5h["full_reset_seconds"] = 0
+
+    if timestamps_7d:
+        earliest_7d = min(timestamps_7d)
+        latest_7d = max(timestamps_7d)
+        stats_7d["earliest_ts"] = earliest_7d
+        stats_7d["latest_ts"] = latest_7d
+        stats_7d["next_reset_ts"] = earliest_7d + (7 * 86400)
+        stats_7d["full_reset_ts"] = latest_7d + (7 * 86400)
+        stats_7d["next_reset_seconds"] = max(0, int(stats_7d["next_reset_ts"] - current_ts))
+        stats_7d["full_reset_seconds"] = max(0, int(stats_7d["full_reset_ts"] - current_ts))
+    else:
+        stats_7d["earliest_ts"] = None
+        stats_7d["latest_ts"] = None
+        stats_7d["next_reset_ts"] = None
+        stats_7d["full_reset_ts"] = None
+        stats_7d["next_reset_seconds"] = 0
+        stats_7d["full_reset_seconds"] = 0
+
+    today_str = datetime.fromtimestamp(current_ts).strftime("%Y-%m-%d")
+    return {
+        "stats_5h": stats_5h,
+        "stats_7d": stats_7d,
+        "stats_all": stats_all,
+        "daily_stats": daily_stats,
+        "calendar_stats": calendar_stats,
+        "today_stats": calendar_stats.get(today_str, _empty_stats_bucket(date_str=today_str)),
+        "conversations": conversations_list,
+        "conversation_count": conversation_count,
+    }
 
 
 def _fetch_via_cli(profile_dir: Path) -> Optional[Dict[str, Any]]:
@@ -1111,232 +1443,13 @@ def get_profile_usage(profile: Dict[str, Any], current_ts: Optional[float] = Non
 
     pdir = Path(profile["profile_dir"])
     cli_dir = pdir / ".gemini" / "antigravity-cli"
-    convos_dir = cli_dir / "conversations"
-    summaries_db = cli_dir / "conversation_summaries.db"
-
-    # 1. Map conversation summaries
-    convo_titles = {}
-    if summaries_db.is_file():
-        try:
-            conn = sqlite3.connect(f"file:{summaries_db.resolve()}?mode=ro", uri=True, timeout=5.0)
-            cur = conn.cursor()
-            cur.execute("SELECT conversation_id, title, last_modified_time FROM conversation_summaries;")
-            for cid, title, last_mod in cur.fetchall():
-                convo_titles[cid] = {
-                    "title": title or "Untitled Conversation",
-                    "last_modified": last_mod or ""
-                }
-            conn.close()
-        except Exception:
-            pass
-
-    # 2. Iterate conversations
-    window_5h_threshold = current_ts - (5 * 3600)
-    window_7d_threshold = current_ts - (7 * 86400)
-
-    stats_5h = {"requests": 0, "prompt_tokens": 0, "candidate_tokens": 0, "cached_tokens": 0, "thinking_tokens": 0, "output_tokens": 0, "total_tokens": 0, "models": {}}
-    stats_7d = {"requests": 0, "prompt_tokens": 0, "candidate_tokens": 0, "cached_tokens": 0, "thinking_tokens": 0, "output_tokens": 0, "total_tokens": 0, "models": {}}
-    stats_all = {"requests": 0, "prompt_tokens": 0, "candidate_tokens": 0, "cached_tokens": 0, "thinking_tokens": 0, "output_tokens": 0, "total_tokens": 0, "models": {}}
-    timestamps_5h = []
-    timestamps_7d = []
-
-    # Daily breakdown for past 7 days: [date_str] -> dict
-    daily_stats = {}
-    for i in range(7):
-        d_str = (datetime.fromtimestamp(current_ts) - timedelta(days=6 - i)).strftime("%Y-%m-%d")
-        daily_stats[d_str] = {"requests": 0, "prompt_tokens": 0, "candidate_tokens": 0, "cached_tokens": 0, "thinking_tokens": 0, "output_tokens": 0, "total_tokens": 0, "models": {}}
-
-    # Calendar Heatmap breakdown (Starting from 2026-09-01)
-    start_dt = datetime(2026, 9, 1).date()
-    end_dt = datetime.fromtimestamp(current_ts).date()
-    calendar_days_count = max(1, (end_dt - start_dt).days + 1)
-    calendar_stats = {}
-    for i in range(calendar_days_count):
-        d_str = (start_dt + timedelta(days=i)).strftime("%Y-%m-%d")
-        calendar_stats[d_str] = {
-            "date": d_str,
-            "requests": 0,
-            "prompt_tokens": 0,
-            "candidate_tokens": 0,
-            "cached_tokens": 0,
-            "thinking_tokens": 0,
-            "output_tokens": 0,
-            "total_tokens": 0,
-            "models": {},
-        }
-
-    conversations_list = []
-
-    if convos_dir.is_dir():
-        for db_path in convos_dir.glob("*.db"):
-            cid = db_path.stem
-            meta_info = convo_titles.get(cid, {"title": f"Conversation {cid[:8]}", "last_modified": ""})
-
-            convo_reqs = 0
-            convo_prompt = 0
-            convo_candidate = 0
-            convo_cached = 0
-            convo_thinking = 0
-            convo_output = 0
-            convo_models = {}
-            convo_steps = []
-
-            try:
-                conn = sqlite3.connect(f"file:{db_path.resolve()}?mode=ro", uri=True, timeout=5.0)
-                get_model = extract_model_resolver(conn)
-                cur = conn.cursor()
-                cur.execute("SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL ORDER BY idx ASC;")
-                for idx, raw_meta in cur.fetchall():
-                    usage = parse_step_metadata(raw_meta)
-                    if not usage or ("prompt_tokens" not in usage and "cached_tokens" not in usage):
-                        continue
-
-                    ts = usage.get("timestamp", 0)
-                    p_tok = usage.get("prompt_tokens", 0)
-                    c_tok = usage.get("candidate_tokens", 0)
-                    cached_tok = usage.get("cached_tokens", 0)
-                    th_tok = usage.get("thinking_tokens", 0)
-                    out_tok = usage.get("output_tokens", 0)
-                    tot_tok = p_tok + c_tok + cached_tok
-                    m_family = get_model(idx)
-
-                    convo_reqs += 1
-                    convo_prompt += p_tok
-                    convo_candidate += c_tok
-                    convo_cached += cached_tok
-                    convo_thinking += th_tok
-                    convo_output += out_tok
-                    convo_models[m_family] = convo_models.get(m_family, 0) + tot_tok
-
-                    dt_str = datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S") if ts else "-"
-                    d_key = datetime.fromtimestamp(ts).strftime("%Y-%m-%d") if ts else ""
-
-                    step_info = {
-                        "step_idx": idx,
-                        "timestamp": ts,
-                        "time_str": dt_str,
-                        "prompt_tokens": p_tok,
-                        "candidate_tokens": c_tok,
-                        "cached_tokens": cached_tok,
-                        "thinking_tokens": th_tok,
-                        "output_tokens": out_tok,
-                        "total_tokens": tot_tok,
-                        "model": m_family,
-                    }
-                    convo_steps.append(step_info)
-
-                    # Accumulate All Time
-                    stats_all["requests"] += 1
-                    stats_all["prompt_tokens"] += p_tok
-                    stats_all["candidate_tokens"] += c_tok
-                    stats_all["cached_tokens"] += cached_tok
-                    stats_all["thinking_tokens"] += th_tok
-                    stats_all["output_tokens"] += out_tok
-                    stats_all["total_tokens"] += tot_tok
-                    stats_all["models"][m_family] = stats_all["models"].get(m_family, 0) + tot_tok
-
-                    # Accumulate Calendar Stats
-                    if d_key in calendar_stats:
-                        calendar_stats[d_key]["requests"] += 1
-                        calendar_stats[d_key]["prompt_tokens"] += p_tok
-                        calendar_stats[d_key]["candidate_tokens"] += c_tok
-                        calendar_stats[d_key]["cached_tokens"] += cached_tok
-                        calendar_stats[d_key]["thinking_tokens"] += th_tok
-                        calendar_stats[d_key]["output_tokens"] += out_tok
-                        calendar_stats[d_key]["total_tokens"] += tot_tok
-                        calendar_stats[d_key]["models"][m_family] = calendar_stats[d_key]["models"].get(m_family, 0) + tot_tok
-
-                    # Accumulate 7 Days
-                    if ts >= window_7d_threshold:
-                        stats_7d["requests"] += 1
-                        stats_7d["prompt_tokens"] += p_tok
-                        stats_7d["candidate_tokens"] += c_tok
-                        stats_7d["cached_tokens"] += cached_tok
-                        stats_7d["thinking_tokens"] += th_tok
-                        stats_7d["output_tokens"] += out_tok
-                        stats_7d["total_tokens"] += tot_tok
-                        stats_7d["models"][m_family] = stats_7d["models"].get(m_family, 0) + tot_tok
-                        timestamps_7d.append(ts)
-                        if d_key in daily_stats:
-                            daily_stats[d_key]["requests"] += 1
-                            daily_stats[d_key]["prompt_tokens"] += p_tok
-                            daily_stats[d_key]["candidate_tokens"] += c_tok
-                            daily_stats[d_key]["cached_tokens"] += cached_tok
-                            daily_stats[d_key]["thinking_tokens"] += th_tok
-                            daily_stats[d_key]["output_tokens"] += out_tok
-                            daily_stats[d_key]["total_tokens"] += tot_tok
-                            daily_stats[d_key]["models"][m_family] = daily_stats[d_key]["models"].get(m_family, 0) + tot_tok
-
-                    # Accumulate 5 Hours
-                    if ts >= window_5h_threshold:
-                        stats_5h["requests"] += 1
-                        stats_5h["prompt_tokens"] += p_tok
-                        stats_5h["candidate_tokens"] += c_tok
-                        stats_5h["cached_tokens"] += cached_tok
-                        stats_5h["thinking_tokens"] += th_tok
-                        stats_5h["output_tokens"] += out_tok
-                        stats_5h["total_tokens"] += tot_tok
-                        stats_5h["models"][m_family] = stats_5h["models"].get(m_family, 0) + tot_tok
-                        timestamps_5h.append(ts)
-
-                conn.close()
-
-                if convo_reqs > 0:
-                    conversations_list.append({
-                        "id": cid,
-                        "title": meta_info["title"],
-                        "last_modified": meta_info["last_modified"],
-                        "requests": convo_reqs,
-                        "prompt_tokens": convo_prompt,
-                        "candidate_tokens": convo_candidate,
-                        "cached_tokens": convo_cached,
-                        "thinking_tokens": convo_thinking,
-                        "output_tokens": convo_output,
-                        "total_tokens": convo_prompt + convo_candidate + convo_cached,
-                        "models": convo_models,
-                        "steps": convo_steps[-20:]  # keep recent 20 steps for detail
-                    })
-
-            except Exception:
-                pass
-
-    conversations_list.sort(key=lambda c: c["last_modified"], reverse=True)
-
-    # 5H Reset Calculations
-    if timestamps_5h:
-        earliest_5h = min(timestamps_5h)
-        latest_5h = max(timestamps_5h)
-        stats_5h["earliest_ts"] = earliest_5h
-        stats_5h["latest_ts"] = latest_5h
-        stats_5h["next_reset_ts"] = earliest_5h + (5 * 3600)
-        stats_5h["full_reset_ts"] = latest_5h + (5 * 3600)
-        stats_5h["next_reset_seconds"] = max(0, int(stats_5h["next_reset_ts"] - current_ts))
-        stats_5h["full_reset_seconds"] = max(0, int(stats_5h["full_reset_ts"] - current_ts))
-    else:
-        stats_5h["earliest_ts"] = None
-        stats_5h["latest_ts"] = None
-        stats_5h["next_reset_ts"] = None
-        stats_5h["full_reset_ts"] = None
-        stats_5h["next_reset_seconds"] = 0
-        stats_5h["full_reset_seconds"] = 0
-
-    # Weekly Reset Calculations (7-day rolling window)
-    if timestamps_7d:
-        earliest_7d = min(timestamps_7d)
-        latest_7d = max(timestamps_7d)
-        stats_7d["earliest_ts"] = earliest_7d
-        stats_7d["latest_ts"] = latest_7d
-        stats_7d["next_reset_ts"] = earliest_7d + (7 * 86400)
-        stats_7d["full_reset_ts"] = latest_7d + (7 * 86400)
-        stats_7d["next_reset_seconds"] = max(0, int(stats_7d["next_reset_ts"] - current_ts))
-        stats_7d["full_reset_seconds"] = max(0, int(stats_7d["full_reset_ts"] - current_ts))
-    else:
-        stats_7d["earliest_ts"] = None
-        stats_7d["latest_ts"] = None
-        stats_7d["next_reset_ts"] = None
-        stats_7d["full_reset_ts"] = None
-        stats_7d["next_reset_seconds"] = 0
-        stats_7d["full_reset_seconds"] = 0
+    scanned = scan_conversations_dir(cli_dir, current_ts=current_ts, include_conversations=True)
+    stats_5h = scanned["stats_5h"]
+    stats_7d = scanned["stats_7d"]
+    stats_all = scanned["stats_all"]
+    daily_stats = scanned["daily_stats"]
+    calendar_stats = scanned["calendar_stats"]
+    conversations_list = scanned["conversations"]
 
     # Fetch Official Quota from Google Antigravity Prediction Service
     official_quota = fetch_official_quota(pdir)
@@ -1570,40 +1683,329 @@ def get_profile_usage(profile: Dict[str, Any], current_ts: Optional[float] = Non
     }
 
 
-def get_all_usage(manager) -> Dict[str, Any]:
-    """Collects usage across all configured profiles."""
+def collect_host_usage_export(
+    manager=None,
+    current_ts: Optional[float] = None,
+    real_home: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Collect lightweight, read-only local token usage across Antigravity Desktop, IDE, CLI, and profiles.
+
+    Never reads OAuth secrets, never calls external Google APIs, never exports conversation content,
+    and never recursively pulls remote peers.
+    """
+    if current_ts is None:
+        current_ts = time.time()
+
+    if real_home is None:
+        if manager is not None and getattr(manager, "real_home", None):
+            real_home = Path(manager.real_home)
+        else:
+            from .utils import detect_real_home
+            real_home = detect_real_home()
+
+    gemini_root = Path(real_home) / ".gemini"
+    candidates: list[tuple[str, str, str, Optional[str], Path]] = [
+        ("antigravity-desktop", "desktop", "Antigravity Desktop", None, gemini_root / "antigravity"),
+        ("antigravity-ide", "ide", "Antigravity IDE", None, gemini_root / "antigravity-ide"),
+    ]
+
+    if manager is not None and hasattr(manager, "list_profiles"):
+        try:
+            for p in manager.list_profiles():
+                pdir = Path(p["profile_dir"]) / ".gemini" / "antigravity-cli"
+                candidates.append((
+                    f"profile-{p.get('name', p.get('id', 'unknown'))}",
+                    "profile",
+                    f"Profile {p.get('name', p.get('id', ''))}",
+                    p.get("email") or None,
+                    pdir,
+                ))
+        except Exception:
+            pass
+
+    candidates.append(("antigravity-cli", "cli", "Antigravity CLI", None, gemini_root / "antigravity-cli"))
+
+    seen_dirs: set[str] = set()
+    seen_cids: set[str] = set()
+    sources = []
+    totals = {
+        "stats_5h": _empty_stats_bucket(),
+        "stats_7d": _empty_stats_bucket(),
+        "stats_all": _empty_stats_bucket(),
+    }
+    totals_calendar = _init_calendar_range(current_ts)
+
+    for source_id, kind, label, email, data_dir in candidates:
+        convos_dir = data_dir / "conversations"
+        if not convos_dir.is_dir():
+            continue
+        try:
+            resolved_dir = str(convos_dir.resolve())
+        except OSError:
+            resolved_dir = str(convos_dir)
+        if resolved_dir in seen_dirs:
+            continue
+        seen_dirs.add(resolved_dir)
+
+        scanned = scan_conversations_dir(
+            data_dir,
+            current_ts=current_ts,
+            include_conversations=False,
+            seen_cids=seen_cids,
+        )
+        if scanned["conversation_count"] == 0 and scanned["stats_all"]["total_tokens"] == 0:
+            continue
+
+        for scope in ("stats_5h", "stats_7d", "stats_all"):
+            _add_stats_bucket(totals[scope], scanned[scope])
+        for d_str, d_stat in scanned["calendar_stats"].items():
+            if d_str in totals_calendar:
+                _add_stats_bucket(totals_calendar[d_str], d_stat)
+
+        sources.append({
+            "source_id": source_id,
+            "kind": kind,
+            "label": label,
+            "email": email,
+            "conversation_count": scanned["conversation_count"],
+            "stats_5h": scanned["stats_5h"],
+            "stats_7d": scanned["stats_7d"],
+            "stats_all": scanned["stats_all"],
+            "today_stats": scanned["today_stats"],
+        })
+
+    today_str = datetime.fromtimestamp(current_ts).strftime("%Y-%m-%d")
+    totals["today"] = totals_calendar.get(today_str, _empty_stats_bucket(date_str=today_str))
+
+    try:
+        hostname = socket.gethostname()
+    except Exception:
+        hostname = "unknown-host"
+
+    return {
+        "schema_version": 1,
+        "host_id": hostname,
+        "hostname": hostname,
+        "platform": sys.platform,
+        "generated_at": datetime.fromtimestamp(current_ts).strftime("%Y-%m-%d %H:%M:%S"),
+        "today_date": today_str,
+        "timestamp": current_ts,
+        "sources": sources,
+        "totals": totals,
+        "totals_calendar": totals_calendar,
+    }
+
+
+def _load_peer_cache(cache_file: Path) -> Optional[Dict[str, Any]]:
+    if not cache_file.is_file():
+        return None
+    try:
+        with open(cache_file, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and isinstance(data.get("payload"), dict):
+            return data
+    except Exception:
+        pass
+    return None
+
+
+def _build_peer_view(
+    peer: Dict[str, Any],
+    payload: Optional[Dict[str, Any]],
+    current_ts: float,
+    status: str,
+    stale: bool,
+    synced_at_ts: Optional[float],
+    error: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Normalize a remote peer snapshot onto the current time window with stale 5h/7d decay."""
+    today_str = datetime.fromtimestamp(current_ts).strftime("%Y-%m-%d")
+    cal = _init_calendar_range(current_ts)
+    stats_5h = _empty_stats_bucket()
+    stats_7d = _empty_stats_bucket()
+    stats_all = _empty_stats_bucket()
+    sources_summary = []
+    hostname = None
+    platform_name = None
+
+    if isinstance(payload, dict):
+        hostname = payload.get("hostname") or payload.get("host_id")
+        platform_name = payload.get("platform")
+        raw_cal = payload.get("totals_calendar")
+        if isinstance(raw_cal, dict):
+            for d_str, d_stat in raw_cal.items():
+                if d_str in cal:
+                    _add_stats_bucket(cal[d_str], d_stat)
+
+        raw_totals = payload.get("totals") if isinstance(payload.get("totals"), dict) else {}
+        _add_stats_bucket(stats_all, raw_totals.get("stats_all"))
+
+        snap_ts = float(payload.get("timestamp") or synced_at_ts or 0.0)
+        age_sec = max(0.0, current_ts - snap_ts) if snap_ts else 1e9
+        if age_sec <= 5 * 3600:
+            _add_stats_bucket(stats_5h, raw_totals.get("stats_5h"))
+
+        if not stale and payload.get("today_date") == today_str and isinstance(raw_totals.get("stats_7d"), dict):
+            _add_stats_bucket(stats_7d, raw_totals.get("stats_7d"))
+        else:
+            # Recompute 7-day rolling totals from calendar days so stale snapshots never over-report
+            for i in range(7):
+                d_str = (datetime.fromtimestamp(current_ts) - timedelta(days=6 - i)).strftime("%Y-%m-%d")
+                if d_str in cal:
+                    _add_stats_bucket(stats_7d, cal[d_str])
+
+        for src in payload.get("sources") or []:
+            if isinstance(src, dict):
+                sources_summary.append({
+                    "source_id": src.get("source_id", ""),
+                    "kind": src.get("kind", ""),
+                    "label": src.get("label", src.get("source_id", "")),
+                    "conversation_count": int(src.get("conversation_count", 0) or 0),
+                    "total_tokens": int((src.get("stats_all") or {}).get("total_tokens", 0) or 0),
+                    "today_tokens": int((src.get("today_stats") or {}).get("total_tokens", 0) or 0),
+                })
+
+    today_stats = cal.get(today_str, _empty_stats_bucket(date_str=today_str))
+    return {
+        "id": peer["id"],
+        "label": peer.get("label") or peer["id"],
+        "hostname": hostname,
+        "platform": platform_name,
+        "status": status,
+        "stale": stale,
+        "last_sync_ts": synced_at_ts,
+        "last_sync_at": (
+            datetime.fromtimestamp(synced_at_ts).strftime("%Y-%m-%d %H:%M:%S")
+            if synced_at_ts
+            else None
+        ),
+        "error": error,
+        "sources": sources_summary,
+        "totals": {
+            "stats_5h": stats_5h,
+            "stats_7d": stats_7d,
+            "stats_all": stats_all,
+            "today": today_stats,
+        },
+        "calendar_stats": cal,
+        "today_stats": today_stats,
+    }
+
+
+def pull_remote_peer(
+    peer: Dict[str, Any],
+    cache_dir: Path,
+    current_ts: Optional[float] = None,
+    force: bool = False,
+) -> Dict[str, Any]:
+    """Actively pull usage export from a remote peer with atomic disk cache fallback when offline."""
+    if current_ts is None:
+        current_ts = time.time()
+
+    pid = str(peer["id"])
+    cache_file = cache_dir / f"{pid}.json"
+    in_pytest = "PYTEST_CURRENT_TEST" in os.environ or "pytest" in sys.modules
+
+    if not force and not in_pytest:
+        with _REMOTE_PEER_MEM_LOCK:
+            mem_entry = _REMOTE_PEER_MEM_CACHE.get(pid)
+            if mem_entry is not None and (current_ts - mem_entry[0] < _REMOTE_PULL_TTL):
+                return mem_entry[1]
+
+    export_url = str(peer["url"]).rstrip("/") + "/api/usage/export"
+    timeout = float(peer.get("timeout", 3.0))
+    headers = {"Accept": "application/json", "User-Agent": "agy-multi-hub"}
+    token = str(peer.get("token") or "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    payload = None
+    err_msg = None
+    try:
+        req = urllib.request.Request(export_url, headers=headers)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw_bytes = resp.read()
+        parsed = json.loads(raw_bytes.decode("utf-8"))
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("totals_calendar"), dict):
+            raise ValueError("Invalid export payload structure")
+        payload = parsed
+    except urllib.error.HTTPError as e:
+        err_msg = f"HTTP {e.code}"
+    except urllib.error.URLError as e:
+        err_msg = str(getattr(e, "reason", e))
+    except Exception as e:
+        err_msg = str(e)
+
+    if payload is not None:
+        envelope = {
+            "peer_id": pid,
+            "label": peer.get("label") or pid,
+            "synced_at": current_ts,
+            "synced_at_str": datetime.fromtimestamp(current_ts).strftime("%Y-%m-%d %H:%M:%S"),
+            "payload": payload,
+        }
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            secure_write_json(cache_file, envelope, mode=0o600)
+        except Exception:
+            pass
+        view = _build_peer_view(
+            peer,
+            payload=payload,
+            current_ts=current_ts,
+            status="online",
+            stale=False,
+            synced_at_ts=current_ts,
+            error=None,
+        )
+    else:
+        cached = _load_peer_cache(cache_file)
+        if cached is not None:
+            view = _build_peer_view(
+                peer,
+                payload=cached.get("payload"),
+                current_ts=current_ts,
+                status="offline",
+                stale=True,
+                synced_at_ts=cached.get("synced_at"),
+                error=err_msg,
+            )
+        else:
+            view = _build_peer_view(
+                peer,
+                payload=None,
+                current_ts=current_ts,
+                status="offline",
+                stale=True,
+                synced_at_ts=None,
+                error=err_msg,
+            )
+
+    with _REMOTE_PEER_MEM_LOCK:
+        _REMOTE_PEER_MEM_CACHE[pid] = (current_ts, view)
+    return view
+
+
+def get_all_usage(
+    manager,
+    include_remote: bool = True,
+    force_remote_sync: bool = False,
+) -> Dict[str, Any]:
+    """Collects usage across all configured profiles and (when configured) remote peers."""
     profiles = manager.list_profiles()
     current_ts = time.time()
     config = manager.get_config() if hasattr(manager, "get_config") else {"min_buffer_pct": 0.0}
     min_buffer_pct = float(config.get("min_buffer_pct", 0.0))
 
     accounts_usage = []
-    totals = {
-        "stats_5h": {"requests": 0, "prompt_tokens": 0, "candidate_tokens": 0, "cached_tokens": 0, "thinking_tokens": 0, "output_tokens": 0, "total_tokens": 0, "models": {}},
-        "stats_7d": {"requests": 0, "prompt_tokens": 0, "candidate_tokens": 0, "cached_tokens": 0, "thinking_tokens": 0, "output_tokens": 0, "total_tokens": 0, "models": {}},
-        "stats_all": {"requests": 0, "prompt_tokens": 0, "candidate_tokens": 0, "cached_tokens": 0, "thinking_tokens": 0, "output_tokens": 0, "total_tokens": 0, "models": {}},
+    local_totals = {
+        "stats_5h": _empty_stats_bucket(),
+        "stats_7d": _empty_stats_bucket(),
+        "stats_all": _empty_stats_bucket(),
         "usable_accounts": 0,
         "exhausted_accounts": 0,
     }
-
-    # Aggregate calendar stats for totals (Starting from 2026-09-01)
-    start_dt = datetime(2026, 9, 1).date()
-    end_dt = datetime.fromtimestamp(current_ts).date()
-    calendar_days_count = max(1, (end_dt - start_dt).days + 1)
-    totals_calendar = {}
-    for i in range(calendar_days_count):
-        d_str = (start_dt + timedelta(days=i)).strftime("%Y-%m-%d")
-        totals_calendar[d_str] = {
-            "date": d_str,
-            "requests": 0,
-            "prompt_tokens": 0,
-            "candidate_tokens": 0,
-            "cached_tokens": 0,
-            "thinking_tokens": 0,
-            "output_tokens": 0,
-            "total_tokens": 0,
-            "models": {},
-        }
+    local_totals_calendar = _init_calendar_range(current_ts)
 
     if profiles:
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(profiles))) as ex:
@@ -1618,36 +2020,60 @@ def get_all_usage(manager) -> Dict[str, Any]:
             continue
 
         if u["usability"]["is_usable"]:
-            totals["usable_accounts"] += 1
+            local_totals["usable_accounts"] += 1
         if u["usability"]["code"] == "WEEKLY_EXHAUSTED":
-            totals["exhausted_accounts"] += 1
+            local_totals["exhausted_accounts"] += 1
 
-        for scope in ["stats_5h", "stats_7d", "stats_all"]:
-            for k in ["requests", "prompt_tokens", "candidate_tokens", "cached_tokens", "thinking_tokens", "output_tokens", "total_tokens"]:
-                totals[scope][k] += u[scope].get(k, 0)
-            for m_k, m_v in u[scope].get("models", {}).items():
-                totals[scope]["models"][m_k] = totals[scope]["models"].get(m_k, 0) + m_v
+        for scope in ("stats_5h", "stats_7d", "stats_all"):
+            _add_stats_bucket(local_totals[scope], u[scope])
 
         for d_str, d_stat in u.get("calendar_stats", {}).items():
-            if d_str in totals_calendar:
-                for k in ["requests", "prompt_tokens", "candidate_tokens", "cached_tokens", "thinking_tokens", "output_tokens", "total_tokens"]:
-                    totals_calendar[d_str][k] += d_stat.get(k, 0)
-                for m_k, m_v in d_stat.get("models", {}).items():
-                    totals_calendar[d_str]["models"][m_k] = totals_calendar[d_str]["models"].get(m_k, 0) + m_v
+            if d_str in local_totals_calendar:
+                _add_stats_bucket(local_totals_calendar[d_str], d_stat)
 
     today_str = datetime.fromtimestamp(current_ts).strftime("%Y-%m-%d")
-    today_totals = totals_calendar.get(today_str, {
-        "date": today_str,
-        "requests": 0,
-        "prompt_tokens": 0,
-        "candidate_tokens": 0,
-        "cached_tokens": 0,
-        "thinking_tokens": 0,
-        "output_tokens": 0,
-        "total_tokens": 0,
-        "models": {},
-    })
-    totals["today"] = today_totals
+    local_totals["today"] = local_totals_calendar.get(today_str, _empty_stats_bucket(date_str=today_str))
+
+    # Build combined totals (start as deep-ish copy of local)
+    totals = {
+        "stats_5h": _empty_stats_bucket(),
+        "stats_7d": _empty_stats_bucket(),
+        "stats_all": _empty_stats_bucket(),
+        "usable_accounts": local_totals["usable_accounts"],
+        "exhausted_accounts": local_totals["exhausted_accounts"],
+    }
+    for scope in ("stats_5h", "stats_7d", "stats_all"):
+        _add_stats_bucket(totals[scope], local_totals[scope])
+
+    totals_calendar = _init_calendar_range(current_ts)
+    for d_str, d_stat in local_totals_calendar.items():
+        _add_stats_bucket(totals_calendar[d_str], d_stat)
+
+    remote_peers_data = []
+    if include_remote and hasattr(manager, "list_remote_peers"):
+        enabled_peers = [p for p in manager.list_remote_peers(include_tokens=True) if p.get("enabled", True)]
+        if enabled_peers:
+            cache_dir = (
+                manager.get_remote_cache_dir()
+                if hasattr(manager, "get_remote_cache_dir")
+                else Path(manager.base_dir) / "remote_usage_cache"
+            )
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(enabled_peers))) as ex:
+                p_futs = [
+                    ex.submit(pull_remote_peer, peer, cache_dir, current_ts, force_remote_sync)
+                    for peer in enabled_peers
+                ]
+                remote_peers_data = [f.result() for f in p_futs]
+
+            for pv in remote_peers_data:
+                p_totals = pv.get("totals") or {}
+                for scope in ("stats_5h", "stats_7d", "stats_all"):
+                    _add_stats_bucket(totals[scope], p_totals.get(scope))
+                for d_str, d_stat in (pv.get("calendar_stats") or {}).items():
+                    if d_str in totals_calendar:
+                        _add_stats_bucket(totals_calendar[d_str], d_stat)
+
+    totals["today"] = totals_calendar.get(today_str, _empty_stats_bucket(date_str=today_str))
 
     return {
         "generated_at": datetime.fromtimestamp(current_ts).strftime("%Y-%m-%d %H:%M:%S"),
@@ -1656,6 +2082,9 @@ def get_all_usage(manager) -> Dict[str, Any]:
         "accounts": accounts_usage,
         "totals": totals,
         "totals_calendar": totals_calendar,
+        "local_totals": local_totals,
+        "local_totals_calendar": local_totals_calendar,
+        "remote_peers": remote_peers_data,
         "config": config,
     }
 
@@ -2643,6 +3072,68 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
       padding-bottom: 1rem;
     }}
 
+    .remote-peers-bar {{
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 0.6rem;
+      margin-bottom: 1rem;
+      padding: 0.55rem 0.85rem;
+      border-radius: 10px;
+      background: rgba(56, 189, 248, 0.05);
+      border: 1px solid rgba(56, 189, 248, 0.16);
+      font-size: 0.78rem;
+    }}
+
+    .remote-peers-list {{
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+    }}
+
+    .peer-pill {{
+      display: inline-flex;
+      align-items: center;
+      gap: 0.4rem;
+      padding: 0.22rem 0.6rem;
+      border-radius: 999px;
+      background: rgba(15, 23, 42, 0.75);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      color: #e2e8f0;
+      font-size: 0.75rem;
+    }}
+
+    .peer-pill.online {{ border-color: rgba(16, 185, 129, 0.4); }}
+    .peer-pill.offline {{ border-color: rgba(148, 163, 184, 0.28); color: #94a3b8; }}
+
+    .peer-dot {{
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      display: inline-block;
+      flex-shrink: 0;
+    }}
+
+    .peer-dot.online {{ background: #10b981; box-shadow: 0 0 6px rgba(16, 185, 129, 0.7); }}
+    .peer-dot.offline {{ background: #64748b; }}
+
+    .peer-sync-btn {{
+      padding: 0.25rem 0.65rem;
+      border-radius: 7px;
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      background: rgba(56, 189, 248, 0.12);
+      color: #7dd3fc;
+      cursor: pointer;
+      font-size: 0.75rem;
+      font-weight: 600;
+      transition: all 0.15s ease;
+    }}
+
+    .peer-sync-btn:hover {{ background: rgba(56, 189, 248, 0.22); color: #fff; }}
+    .peer-sync-btn:disabled {{ opacity: 0.6; cursor: wait; }}
+
     .activity-split-grid {{
       display: grid;
       grid-template-columns: 1fr 1fr;
@@ -3544,6 +4035,8 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
         </div>
       </div>
 
+      <div id="remote-peers-bar" class="remote-peers-bar" style="display:none"></div>
+
       <!-- Split Grid: Left = Calendar Heatmap, Right = Trend Curve Chart -->
       <div class="activity-split-grid">
         <!-- Left: Heatmap -->
@@ -3688,6 +4181,16 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
         allCalls: "总模型调用:",
         updated: "更新时间:",
         allCombined: "全部账号合并",
+        allHostsCombined: "全部合并 (全主机)",
+        localHostOnly: "本机合计",
+        hostDist: "主机分布",
+        localHostLabel: "本机",
+        peerOnline: "在线",
+        peerOfflineCached: "离线·缓存",
+        peerOfflineNoData: "离线·无缓存",
+        syncPeersBtn: "🔄 同步远端",
+        syncingPeers: "同步中...",
+        remoteHostsLabel: "跨机聚合:",
         accTabPrefix: "账号",
         actTitle: "每日 Token 活跃度与用量走势",
         calTitle: "📅 活跃日历",
@@ -3888,6 +4391,16 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
         allCalls: "Total Calls:",
         updated: "Updated:",
         allCombined: "All Accounts",
+        allHostsCombined: "All Hosts",
+        localHostOnly: "Local Host",
+        hostDist: "By Host",
+        localHostLabel: "Local",
+        peerOnline: "Online",
+        peerOfflineCached: "Offline (cached)",
+        peerOfflineNoData: "Offline",
+        syncPeersBtn: "🔄 Sync Peers",
+        syncingPeers: "Syncing...",
+        remoteHostsLabel: "Remote Hosts:",
         accTabPrefix: "Account",
         actTitle: "Daily Token Activity & Usage Trend",
         calTitle: "📅 Activity Calendar",
@@ -4898,12 +5411,59 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
         container.appendChild(card);
       }});
 
+      // Render Remote Peers Status Bar (only when remote peers are configured)
+      const remotePeers = Array.isArray(data.remote_peers) ? data.remote_peers : [];
+      const peersBar = document.getElementById('remote-peers-bar');
+      if (peersBar) {{
+        if (remotePeers.length > 0) {{
+          peersBar.style.display = 'flex';
+          let pillsHtml = `<div class="remote-peers-list"><span style="color:#7dd3fc;font-weight:700">${{t('remoteHostsLabel')}}</span>`;
+          remotePeers.forEach(p => {{
+            const isOnline = p.status === 'online';
+            const cls = isOnline ? 'online' : 'offline';
+            const srcParts = (p.sources || []).map(s => `${{s.kind === 'desktop' ? 'Desktop' : (s.kind === 'ide' ? 'IDE' : (s.kind === 'cli' ? 'CLI' : s.label))}} ${{s.conversation_count || 0}}`);
+            const srcText = srcParts.length ? ` · ${{srcParts.join(' / ')}}` : '';
+            const syncLabel = isOnline
+              ? `${{t('peerOnline')}}${{p.last_sync_at ? ' · ' + p.last_sync_at.slice(11, 16) : ''}}`
+              : (p.last_sync_at ? `${{t('peerOfflineCached')}} ${{p.last_sync_at.slice(5, 16)}}` : t('peerOfflineNoData'));
+            const titleAttr = p.error ? ` title="${{escAttr(p.error)}}"` : '';
+            pillsHtml += `<span class="peer-pill ${{cls}}"${{titleAttr}}><span class="peer-dot ${{cls}}"></span><strong>${{escAttr(p.label || p.id)}}</strong><span style="opacity:0.78">${{escAttr(syncLabel)}}${{escAttr(srcText)}}</span></span>`;
+          }});
+          pillsHtml += `</div><button class="peer-sync-btn" id="btn-sync-peers" onclick="syncRemotePeers()">${{t('syncPeersBtn')}}</button>`;
+          peersBar.innerHTML = pillsHtml;
+        }} else {{
+          peersBar.style.display = 'none';
+          peersBar.innerHTML = '';
+        }}
+      }}
+
       // Setup Combined Activity Tabs (Heatmap + Trend Chart)
       const heatmapTabs = document.getElementById('heatmap-tabs');
-      heatmapTabs.innerHTML = `<button class="tab-btn active" id="btn-tab-all" onclick="switchAccountView('all', this)">${{t('allCombined')}}</button>`;
+      const allLabel = remotePeers.length > 0 ? t('allHostsCombined') : t('allCombined');
+      heatmapTabs.innerHTML = `<button class="tab-btn" id="btn-tab-all" data-tab-key="all" onclick="switchAccountView('all', this)">${{allLabel}}</button>`;
+      if (remotePeers.length > 0) {{
+        const localBtn = document.createElement('button');
+        localBtn.className = 'tab-btn';
+        localBtn.setAttribute('data-tab-key', 'local');
+        localBtn.innerText = t('localHostOnly');
+        localBtn.onclick = () => switchAccountView('local', localBtn);
+        heatmapTabs.appendChild(localBtn);
+
+        remotePeers.forEach(p => {{
+          const key = `peer:${{p.id}}`;
+          const btn = document.createElement('button');
+          btn.className = 'tab-btn';
+          btn.setAttribute('data-tab-key', key);
+          const dot = p.status === 'online' ? '●' : '○';
+          btn.innerText = `${{dot}} ${{p.label || p.id}}`;
+          btn.onclick = () => switchAccountView(key, btn);
+          heatmapTabs.appendChild(btn);
+        }});
+      }}
       boardAccounts.forEach(acc => {{
         const btn = document.createElement('button');
         btn.className = 'tab-btn';
+        btn.setAttribute('data-tab-key', acc.name);
         btn.innerText = `${{t('accTabPrefix')}} ${{acc.id}} (${{acc.name}})`;
         btn.onclick = () => switchAccountView(acc.name, btn);
         heatmapTabs.appendChild(btn);
@@ -4949,14 +5509,40 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
       renderTrendChart(currentAccount, currentTrendRange);
     }}
 
+    function resolveActivitySource(accountName) {{
+      const todayDate = data.today_date || new Date().toISOString().slice(0, 10);
+      let sourceCalendar = {{}};
+      let todayStat = {{ total_tokens: 0, requests: 0 }};
+
+      if (accountName === 'all') {{
+        sourceCalendar = data.totals_calendar || {{}};
+        todayStat = (data.totals && data.totals.today) ? data.totals.today : (sourceCalendar[todayDate] || todayStat);
+      }} else if (accountName === 'local') {{
+        sourceCalendar = data.local_totals_calendar || data.totals_calendar || {{}};
+        todayStat = (data.local_totals && data.local_totals.today) ? data.local_totals.today : (sourceCalendar[todayDate] || todayStat);
+      }} else if (String(accountName || '').startsWith('peer:')) {{
+        const pid = String(accountName).slice(5);
+        const peer = (data.remote_peers || []).find(p => p.id === pid);
+        sourceCalendar = peer ? (peer.calendar_stats || {{}}) : {{}};
+        todayStat = (peer && peer.today_stats) ? peer.today_stats : (sourceCalendar[todayDate] || todayStat);
+      }} else {{
+        const acc = (data.accounts || []).find(a => a.name === accountName);
+        sourceCalendar = acc ? (acc.calendar_stats || {{}}) : {{}};
+        todayStat = (acc && acc.today_stats) ? acc.today_stats : (sourceCalendar[todayDate] || todayStat);
+      }}
+      return {{ sourceCalendar, todayStat, todayDate }};
+    }}
+
     function switchAccountView(accountName, clickedBtn) {{
       currentAccount = accountName;
       document.querySelectorAll('#heatmap-tabs .tab-btn').forEach(b => b.classList.remove('active'));
       if (clickedBtn) {{
         clickedBtn.classList.add('active');
       }} else {{
-        const firstTab = document.querySelector('#heatmap-tabs .tab-btn');
-        if (firstTab) firstTab.classList.add('active');
+        const matchedTab = Array.from(document.querySelectorAll('#heatmap-tabs .tab-btn')).find(
+          b => b.getAttribute('data-tab-key') === accountName
+        ) || document.querySelector('#heatmap-tabs .tab-btn');
+        if (matchedTab) matchedTab.classList.add('active');
       }}
       renderHeatmap(accountName, currentHeatmapRange);
       renderTrendChart(accountName, currentTrendRange);
@@ -4982,18 +5568,7 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
 
     function renderHeatmap(accountName, rangeKey) {{
       if (!rangeKey) rangeKey = currentHeatmapRange;
-      let sourceCalendar = {{}};
-      let todayStat = {{ total_tokens: 0, requests: 0 }};
-      const todayDate = data.today_date || new Date().toISOString().slice(0, 10);
-
-      if (accountName === 'all') {{
-        sourceCalendar = data.totals_calendar || {{}};
-        todayStat = (data.totals && data.totals.today) ? data.totals.today : (sourceCalendar[todayDate] || todayStat);
-      }} else {{
-        const acc = data.accounts.find(a => a.name === accountName);
-        sourceCalendar = acc ? (acc.calendar_stats || {{}}) : {{}};
-        todayStat = (acc && acc.today_stats) ? acc.today_stats : (sourceCalendar[todayDate] || todayStat);
-      }}
+      const {{ sourceCalendar, todayStat, todayDate }} = resolveActivitySource(accountName);
 
       const allDays = Object.values(sourceCalendar);
       if (!allDays.length) return;
@@ -5122,18 +5697,7 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
     // Token Trend Curve Chart Renderer
     // ==========================================
     function renderTrendChart(accountName, rangeKey) {{
-      let sourceCalendar = {{}};
-      let todayStat = {{ total_tokens: 0, requests: 0 }};
-      const todayDate = data.today_date || new Date().toISOString().slice(0, 10);
-
-      if (accountName === 'all') {{
-        sourceCalendar = data.totals_calendar || {{}};
-        todayStat = (data.totals && data.totals.today) ? data.totals.today : (sourceCalendar[todayDate] || todayStat);
-      }} else {{
-        const acc = data.accounts.find(a => a.name === accountName);
-        sourceCalendar = acc ? (acc.calendar_stats || {{}}) : {{}};
-        todayStat = (acc && acc.today_stats) ? acc.today_stats : (sourceCalendar[todayDate] || todayStat);
-      }}
+      const {{ sourceCalendar, todayStat, todayDate }} = resolveActivitySource(accountName);
 
       const allDays = Object.values(sourceCalendar);
       if (!allDays.length) return;
@@ -5641,6 +6205,37 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
         }}
       }}
 
+      let hostsHtml = '';
+      if (currentAccount === 'all' && Array.isArray(data.remote_peers) && data.remote_peers.length > 0 && tok > 0) {{
+        const hostRows = [];
+        const localDay = (data.local_totals_calendar && data.local_totals_calendar[d]) ? data.local_totals_calendar[d] : null;
+        if (localDay && localDay.total_tokens > 0) {{
+          hostRows.push([t('localHostLabel'), localDay.total_tokens, '#38bdf8']);
+        }}
+        data.remote_peers.forEach(p => {{
+          const pDay = (p.calendar_stats && p.calendar_stats[d]) ? p.calendar_stats[d] : null;
+          if (pDay && pDay.total_tokens > 0) {{
+            hostRows.push([p.label || p.id, pDay.total_tokens, '#34d399']);
+          }}
+        }});
+        if (hostRows.length > 0) {{
+          hostsHtml += `<div style="margin-top:0.35rem;padding-top:0.25rem;border-top:1px solid rgba(255,255,255,0.08)">`;
+          hostsHtml += `<div style="font-size:0.75rem;color:var(--text-muted);margin-bottom:2px">${{t('hostDist')}}:</div>`;
+          hostRows.forEach(([hName, hVal, hCol]) => {{
+            const hPct = tok > 0 ? Math.round((hVal / tok) * 100) : 0;
+            hostsHtml += `
+              <div style="display:flex;justify-content:space-between;gap:1.2rem;margin-bottom:2px">
+                <span style="color:${{hCol}};display:flex;align-items:center;gap:4px">
+                  <span style="width:6px;height:6px;border-radius:50%;background:${{hCol}};display:inline-block"></span>${{escAttr(hName)}}:
+                </span>
+                <span><strong style="color:${{hCol}}">${{formatNumber(hVal)}}</strong> <span style="color:var(--text-muted);font-size:0.72rem">(${{hPct}}%)</span></span>
+              </div>
+            `;
+          }});
+          hostsHtml += `</div>`;
+        }}
+      }}
+
       tooltip.innerHTML = `
         <div style="font-weight:700;color:#fff;margin-bottom:0.35rem;border-bottom:1px solid rgba(255,255,255,0.1);padding-bottom:0.25rem">${{dateHeader}}</div>
         <div style="display:flex;justify-content:space-between;gap:1.2rem;margin-bottom:2px">
@@ -5671,6 +6266,7 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
           <span style="color:var(--text-muted)">└ 纯输出 (Out):</span>
           <span>${{formatNumber(out)}}</span>
         </div>
+        ${{hostsHtml}}
         ${{modelsHtml}}
       `;
       tooltip.style.display = 'block';
@@ -6238,6 +6834,38 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
         await fetchUsageUpdate();
       }} catch (err) {{
         // Leave the checkbox; the next refresh reconciles it.
+      }}
+    }}
+
+    async function syncRemotePeers() {{
+      const btn = document.getElementById('btn-sync-peers');
+      if (btn) {{
+        btn.disabled = true;
+        btn.innerText = t('syncingPeers');
+      }}
+      try {{
+        const resp = await fetch('/api/peers/sync', {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify({{}}),
+        }});
+        if (resp.ok) {{
+          const res = await resp.json();
+          if (res && res.data) {{
+            Object.assign(data, res.data);
+            updateStaticTexts();
+            initDashboard();
+            updateCountdowns();
+          }}
+        }}
+      }} catch (err) {{
+        // Silent fallback
+      }} finally {{
+        const b2 = document.getElementById('btn-sync-peers');
+        if (b2) {{
+          b2.disabled = false;
+          b2.innerText = t('syncPeersBtn');
+        }}
       }}
     }}
 

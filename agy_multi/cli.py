@@ -1348,6 +1348,136 @@ def cmd_serve(manager: ProfileManager, args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_peer(manager: ProfileManager, args: argparse.Namespace) -> int:
+    """Manage remote peers for cross-host usage aggregation (active pull + disk cache)."""
+    from .usage import collect_host_usage_export, pull_remote_peer, _load_peer_cache
+
+    action = getattr(args, "peer_action", None) or "list"
+
+    if action in ("list", "ls"):
+        peers = manager.list_remote_peers(include_tokens=False)
+        if not peers:
+            print(f"{YELLOW}No remote peers configured.{RESET}")
+            print(f"  Add one with: {CYAN}agy-multi peer add win-pc http://<tailscale-ip>:8989 --label \"Windows PC\" --token <token>{RESET}")
+            return 0
+        cache_dir = manager.get_remote_cache_dir()
+        rows = []
+        for p in peers:
+            cached = _load_peer_cache(cache_dir / f"{p['id']}.json")
+            last_sync = cached.get("synced_at_str", "-") if cached else "never"
+            rows.append([
+                p["id"],
+                p["label"],
+                p["url"],
+                "yes" if p.get("has_token") else "no",
+                "enabled" if p.get("enabled", True) else "disabled",
+                last_sync,
+            ])
+        print(f"\n{BOLD}Configured Remote Peers ({len(peers)}):{RESET}")
+        print(format_table(rows, ["ID", "Label", "URL", "Token", "State", "Last Cached Sync"]))
+        return 0
+
+    if action == "add":
+        try:
+            saved = manager.add_remote_peer(
+                peer_id=args.peer_id,
+                url=args.url,
+                label=getattr(args, "label", None),
+                token=getattr(args, "token", None),
+                timeout=getattr(args, "timeout", 3.0),
+            )
+        except ValueError as e:
+            print(f"{RED}Error: {e}{RESET}")
+            return 1
+
+        print(f"{GREEN}✓ Saved remote peer '{saved['id']}' ({saved['label']}) -> {saved['url']}{RESET}")
+        if not getattr(args, "no_sync", False):
+            peers_with_tok = manager.list_remote_peers(include_tokens=True)
+            target = next((p for p in peers_with_tok if p["id"] == saved["id"]), None)
+            if target:
+                res = pull_remote_peer(target, manager.get_remote_cache_dir(), force=True)
+                if res["status"] == "online":
+                    srcs = ", ".join(f"{s['label']}:{s['conversation_count']}" for s in res.get("sources", [])) or "none"
+                    tot = res["totals"]["stats_all"]["total_tokens"]
+                    today_tot = res["totals"]["today"]["total_tokens"]
+                    print(f"{GREEN}  ● Connected & synced! Sources: [{srcs}] | Today: {today_tot:,} | All-time: {tot:,} tokens{RESET}")
+                else:
+                    print(f"{YELLOW}  ○ Saved, but peer is currently unreachable ({res.get('error') or 'offline'}). Will sync automatically once online.{RESET}")
+        return 0
+
+    if action in ("remove", "rm", "del"):
+        try:
+            removed = manager.remove_remote_peer(args.peer_id, purge_cache=not getattr(args, "keep_cache", False))
+        except ValueError as e:
+            print(f"{RED}Error: {e}{RESET}")
+            return 1
+        if not removed:
+            print(f"{YELLOW}Peer '{args.peer_id}' not found.{RESET}")
+            return 1
+        print(f"{GREEN}✓ Removed remote peer '{args.peer_id}'.{RESET}")
+        return 0
+
+    if action == "sync":
+        peers = manager.list_remote_peers(include_tokens=True)
+        target_id = getattr(args, "peer_id", None)
+        if target_id:
+            peers = [p for p in peers if p["id"] == target_id]
+            if not peers:
+                print(f"{RED}Peer '{target_id}' not found.{RESET}")
+                return 1
+        if not peers:
+            print(f"{YELLOW}No remote peers configured.{RESET}")
+            return 0
+        cache_dir = manager.get_remote_cache_dir()
+        any_failed = False
+        for p in peers:
+            res = pull_remote_peer(p, cache_dir, force=True)
+            srcs = ", ".join(f"{s['label']}:{s['conversation_count']}" for s in res.get("sources", [])) or "none"
+            today_tot = res["totals"]["today"]["total_tokens"]
+            d7_tot = res["totals"]["stats_7d"]["total_tokens"]
+            all_tot = res["totals"]["stats_all"]["total_tokens"]
+            if res["status"] == "online":
+                print(
+                    f"{GREEN}● {p['id']} ({p['label']}): synced{RESET} "
+                    f"[{srcs}] | Today: {today_tot:,} | 7D: {d7_tot:,} | All: {all_tot:,}"
+                )
+            else:
+                any_failed = True
+                cached_note = f"cached {res['last_sync_at']}" if res.get("last_sync_at") else "no cache"
+                print(
+                    f"{YELLOW}○ {p['id']} ({p['label']}): offline ({res.get('error')}) [{cached_note}]{RESET} "
+                    f"| Today: {today_tot:,} | 7D: {d7_tot:,} | All: {all_tot:,}"
+                )
+        return 1 if any_failed else 0
+
+    if action == "export":
+        data = collect_host_usage_export(manager)
+        if getattr(args, "json", False):
+            print(json.dumps(data, ensure_ascii=False, indent=2))
+            return 0
+        print(f"\n{BOLD}Local Host Usage Export ({data['hostname']} / {data['platform']}):{RESET}")
+        sources = data.get("sources", [])
+        if not sources:
+            print(f"  {YELLOW}No Antigravity Desktop / IDE / CLI conversation databases found.{RESET}")
+            return 0
+        rows = []
+        for s in sources:
+            rows.append([
+                s["source_id"],
+                s["label"],
+                str(s["conversation_count"]),
+                f"{s['today_stats']['total_tokens']:,}",
+                f"{s['stats_7d']['total_tokens']:,}",
+                f"{s['stats_all']['total_tokens']:,}",
+            ])
+        print(format_table(rows, ["Source ID", "Label", "Convos", "Today Tokens", "7D Tokens", "All-Time Tokens"]))
+        print(f"  Total Today: {BOLD}{data['totals']['today']['total_tokens']:,}{RESET} | All-Time: {BOLD}{data['totals']['stats_all']['total_tokens']:,}{RESET}\n")
+        return 0
+
+    print(f"{RED}Unknown peer action: {action}{RESET}")
+    return 1
+
+
 def cmd_init(manager, args):
     print(f"\n{BOLD}{CYAN}======================================================{RESET}")
     print(f"{BOLD}{CYAN}   🚀 Welcome to agy-multi Setup Wizard              {RESET}")
@@ -1585,6 +1715,29 @@ def main():
     p_refresh.add_argument("identifier", nargs="?", default=None, help="Profile ID or name (optional: all profiles if omitted)")
     p_refresh.add_argument("-f", "--force", action="store_true", help="Force refresh even if token has not expired")
 
+    # peer / peers (cross-host active pull aggregation)
+    p_peer = subparsers.add_parser("peer", aliases=["peers"], help="Manage remote hosts for cross-machine usage aggregation (active pull)")
+    peer_sub = p_peer.add_subparsers(dest="peer_action", help="Peer action")
+    peer_sub.add_parser("list", aliases=["ls"], help="List configured remote peers and cache status")
+
+    p_peer_add = peer_sub.add_parser("add", help="Add or update a remote peer (e.g. Windows PC running agy-multi serve)")
+    p_peer_add.add_argument("peer_id", help="Short peer identifier (e.g. win-pc)")
+    p_peer_add.add_argument("url", help="Remote peer base URL (e.g. http://100.x.y.z:8989)")
+    p_peer_add.add_argument("--label", default=None, help="Display label on dashboard (e.g. 'Windows PC')")
+    p_peer_add.add_argument("--token", default=None, help="Bearer token configured on the remote peer")
+    p_peer_add.add_argument("--timeout", type=float, default=3.0, help="HTTP pull timeout in seconds (default: 3.0)")
+    p_peer_add.add_argument("--no-sync", action="store_true", help="Save peer without running an immediate sync test")
+
+    p_peer_rm = peer_sub.add_parser("remove", aliases=["rm", "del"], help="Remove a configured remote peer")
+    p_peer_rm.add_argument("peer_id", help="Peer identifier to remove")
+    p_peer_rm.add_argument("--keep-cache", action="store_true", help="Keep cached snapshot file on disk")
+
+    p_peer_sync = peer_sub.add_parser("sync", help="Force an immediate active pull from remote peers")
+    p_peer_sync.add_argument("peer_id", nargs="?", default=None, help="Specific peer ID to sync (optional: all peers)")
+
+    p_peer_export = peer_sub.add_parser("export", help="Preview local Desktop / IDE / CLI usage export on this host")
+    p_peer_export.add_argument("--json", action="store_true", help="Output raw export JSON")
+
     # Parse known args so trailing args can be forwarded to agy in `run` and `relay`
     if len(sys.argv) > 1 and sys.argv[1] == "run":
         if "-h" in sys.argv or "--help" in sys.argv:
@@ -1650,6 +1803,8 @@ def main():
         sys.exit(cmd_install_helpers(manager, args))
     elif args.command == "refresh":
         sys.exit(cmd_refresh(manager, args))
+    elif args.command in ("peer", "peers"):
+        sys.exit(cmd_peer(manager, args))
     else:
         parser.print_help()
         sys.exit(1)

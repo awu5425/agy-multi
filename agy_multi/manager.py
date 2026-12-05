@@ -13,6 +13,7 @@ import shutil
 import sqlite3
 import subprocess
 import logging
+import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List
@@ -122,6 +123,135 @@ class ProfileManager:
         registry["config"] = cfg
         self._save_registry(registry)
         return self.get_config()
+
+    _PEER_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,39}$")
+
+    @classmethod
+    def validate_peer_id(cls, peer_id: str) -> str:
+        pid = str(peer_id or "").strip()
+        if not cls._PEER_ID_RE.match(pid):
+            raise ValueError(
+                f"Invalid peer ID '{peer_id}': must be 1-40 chars of letters, digits, '-' or '_' starting with alphanumeric."
+            )
+        return pid
+
+    @staticmethod
+    def normalize_peer_url(url: str) -> str:
+        raw = str(url or "").strip()
+        if not raw:
+            raise ValueError("Peer URL is required.")
+        if "://" not in raw:
+            raw = "http://" + raw
+        parsed = urllib.parse.urlsplit(raw)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError(f"Invalid peer URL '{url}': only http:// and https:// with a valid host are allowed.")
+        path = parsed.path.rstrip("/")
+        if path.endswith("/api/usage/export"):
+            path = path[: -len("/api/usage/export")]
+        return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
+
+    def get_remote_cache_dir(self) -> Path:
+        cache_dir = self.base_dir / "remote_usage_cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            cache_dir.chmod(0o700)
+        except OSError:
+            pass
+        return cache_dir
+
+    def list_remote_peers(self, include_tokens: bool = False) -> List[Dict[str, Any]]:
+        registry = self._load_registry()
+        raw_peers = registry.get("remote_peers", [])
+        if not isinstance(raw_peers, list):
+            return []
+        peers: List[Dict[str, Any]] = []
+        for entry in raw_peers:
+            if not isinstance(entry, dict) or not entry.get("id") or not entry.get("url"):
+                continue
+            item = {
+                "id": str(entry["id"]),
+                "label": str(entry.get("label") or entry["id"]),
+                "url": str(entry["url"]),
+                "enabled": bool(entry.get("enabled", True)),
+                "timeout": float(entry.get("timeout", 3.0)),
+                "has_token": bool(entry.get("token")),
+            }
+            if include_tokens:
+                item["token"] = entry.get("token") or ""
+            peers.append(item)
+        return peers
+
+    def add_remote_peer(
+        self,
+        peer_id: str,
+        url: str,
+        label: Optional[str] = None,
+        token: Optional[str] = None,
+        enabled: bool = True,
+        timeout: float = 3.0,
+    ) -> Dict[str, Any]:
+        pid = self.validate_peer_id(peer_id)
+        norm_url = self.normalize_peer_url(url)
+        try:
+            timeout_val = float(timeout)
+        except (ValueError, TypeError):
+            raise ValueError(f"Invalid timeout: {timeout}")
+        if not (0.5 <= timeout_val <= 30.0):
+            raise ValueError(f"Peer timeout must be between 0.5 and 30.0 seconds, got {timeout_val}")
+
+        registry = self._load_registry()
+        raw_peers = registry.get("remote_peers", [])
+        if not isinstance(raw_peers, list):
+            raw_peers = []
+
+        existing = next((p for p in raw_peers if isinstance(p, dict) and p.get("id") == pid), None)
+        entry = {
+            "id": pid,
+            "label": (label or (existing.get("label") if existing else None) or pid).strip(),
+            "url": norm_url,
+            "enabled": bool(enabled),
+            "timeout": timeout_val,
+        }
+        if token is not None:
+            if token.strip():
+                entry["token"] = token.strip()
+        elif existing and existing.get("token"):
+            entry["token"] = existing["token"]
+
+        if existing is not None:
+            raw_peers = [entry if (isinstance(p, dict) and p.get("id") == pid) else p for p in raw_peers]
+        else:
+            raw_peers.append(entry)
+
+        registry["remote_peers"] = raw_peers
+        self._save_registry(registry)
+        return {
+            "id": entry["id"],
+            "label": entry["label"],
+            "url": entry["url"],
+            "enabled": entry["enabled"],
+            "timeout": entry["timeout"],
+            "has_token": bool(entry.get("token")),
+        }
+
+    def remove_remote_peer(self, peer_id: str, purge_cache: bool = True) -> bool:
+        pid = self.validate_peer_id(peer_id)
+        registry = self._load_registry()
+        raw_peers = registry.get("remote_peers", [])
+        if not isinstance(raw_peers, list):
+            return False
+        new_peers = [p for p in raw_peers if not (isinstance(p, dict) and p.get("id") == pid)]
+        if len(new_peers) == len(raw_peers):
+            return False
+        registry["remote_peers"] = new_peers
+        self._save_registry(registry)
+        if purge_cache:
+            cache_file = self.base_dir / "remote_usage_cache" / f"{pid}.json"
+            try:
+                cache_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return True
 
     def get_profile_dir(self, profile_name: str) -> Path:
         return self.base_dir / profile_name
