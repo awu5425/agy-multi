@@ -124,13 +124,31 @@ agy-multi serve --host 0.0.0.0 --port 8989 --token YOUR_SECURE_TOKEN  # 局域�
 - **配额一览（官方顺序对齐）** — 严格对齐官方展示逻辑：优先显示 **5 小时滚动配额**，随后显示 **周配额**，精确到秒的重置倒计时；🧠 Claude & GPT 周配额进度与耗尽预警。
 - **高密度紧凑布局** — 重置倒计时胶囊气泡（Countdown Pill）深度融合至配额进度条（Quota Meter）内部，消除独立多余高度，卡片垂直信息密度显著提升。
 - **智能预警机制** — 当周配额低于 20% 时，状态栏呈现醒目的黄色预警徽标（`LOW_WEEKLY`），兼具低额度提醒与自动接力兜底能力。
-- **Token 深度分析** — 趋势曲线支持 Total / Read·Write·Cache / Thinking·Output 视图，线性 ↔ 对数刻度自由切换，GitHub 风格活跃度日历支持悬浮查看明细（Prompt / Thinking / Output / 请求次数）。
+- **Token 深度分析** — 趋势曲线支持总计 / 按模型 / 读·写·缓存 / 思考·输出视图，线性 ↔ 对数刻度自由切换，GitHub 风格活跃度日历支持悬浮查看明细（Prompt / 缓存 / Thinking / Output / 主机分布 / 请求次数）。
+- **跨主机用量聚合（主动 Pull）** — 支持通过局域网、Tailscale、WireGuard 或 SSH 隧道主动拉取其他主机（Windows / macOS / Linux 上的 Antigravity Desktop、IDE 或 CLI）的本地只读用量统计，在看板提供全主机合并视图、单机标签与悬停主机分布。
 - **一键接力** — 点击任意会话卡片上的 🚀 接力 按钮即可立即迁移。
 - **设置面板** — 配额保留缓冲滑块（0–50%，步长 0.5%）、自动接管开关、实时保存生效。
 - **接力生命周期图** — 全屏查看 5 阶段交接时序流程图。
 - **终端导出** — `agy-multi usage`，支持 `--csv`、`--html`、`--json` 静态导出。
 
-> 🔐 **安全性**：默认仅监听本地回环地址；一旦绑定非 127.0.0.1 地址，所有端点（包括 GET）均强制要求鉴权。未指定 `--token` 时将自动生成高强度 Token 并打印在控制台。OAuth 凭据文件权限为 `0600`，目录权限为 `0700`。
+### 跨主机用量聚合（Desktop + CLI）
+
+如果你的账号同时在另一台机器上消耗（例如 Windows PC 上运行 Antigravity Desktop），可以把该机器的真实 Token 消耗主动拉取到主看板合并展示，无需同步任何账号凭证或对话正文：
+
+```bash
+# 1. 在远端主机（如运行 Antigravity Desktop / CLI 的 Windows PC）上：
+agy-multi peer export                                              # 预览本机自动识别的 Desktop / IDE / CLI 统计
+agy-multi serve --host <远端内网或Tailscale_IP> --port 8989 --token <随机TOKEN> -d  # 仅绑定内网 IP 后台运行
+
+# 2. 在主看板主机上登记并拉取：
+agy-multi peer add win-pc http://<远端IP>:8989 --label "Windows PC" --token <同上TOKEN>
+agy-multi peer sync                                                # 随时手动触发立即同步
+```
+
+- **只读且隐私安全**：`GET /api/usage/export` 以只读模式扫描本地 SQLite（带 mtime/WAL 增量缓存），仅返回按天聚合的 Token 与模型计数——不传对话原文、不读 OAuth 凭证、不调用 Google 外部接口。
+- **休眠/离线不丢数**：主看板将每个远端节点的最新快照原子落盘缓存（`0600`）；远端 PC 关机或休眠时无缝沿用缓存，历史曲线不塌陷，且过期的 5 小时窗口会自动归零衰减。
+
+> 🔐 **安全性**：默认仅监听本地回环地址；一旦绑定非 127.0.0.1 地址，所有端点（包括 GET）均强制要求鉴权。未指定 `--token` 时将自动生成高强度 Token 并打印在控制台。OAuth 凭据与远端缓存文件权限为 `0600`，目录权限为 `0700`；远端 Token 强制脱敏，绝不出现在 `/api/usage`、`/api/peers`、`/api/config` 或看板 HTML 中。
 
 
 ---
@@ -173,6 +191,9 @@ agy-multi creds [--save]              # 检查或自动发现并保存 OAuth 客
 agy-multi server [-d] [--status] [--stop] # 启动看板服务（支持 Linux 与 Windows 脱机后台常驻）
                                            # 说明：Tailscale CGNAT (100.64.0.0/10) 自动信任；
                                            # 如通过 MagicDNS (*.ts.net) 访问，请设置 AGY_MULTI_TAILNET=your-tailnet.ts.net
+agy-multi peer add <id> <url> [--label 名称] [--token T] # 添加远端主机用于跨机主动 Pull 聚合
+agy-multi peer list | sync [id] | remove <id>            # 查看、立即同步或移除远端主机
+agy-multi peer export [--json]                           # 预览本机 Desktop / IDE / CLI 导出用量
 agy-multi usage | dash [--csv] [--html PATH] [--json] # 终端用量概览与 HTML 看板（别名 dash）
 ```
 
@@ -188,7 +209,7 @@ agy-multi usage | dash [--csv] [--html PATH] [--json] # 终端用量概览与 HT
 | 5H 配额看门狗与自动接力 | ✅ 完全支持 | ✅ 完全支持 (Sentinel 哨兵文件 IPC) | ⚠️ 基础支持 | ❌ 不支持 |
 | Orca 客户端分屏与自动改名 | ✅ 完全支持 | ✅ 完全支持 (`orca terminal rename / split`) | ✅ 完全支持 | — |
 | Windows Terminal 原生分屏 | — | ✅ 完全支持 (`agy-multi wt / split`) | — | — |
-| Web 实时用量看板 | ✅ 完全支持 | ✅ 完全支持 | ✅ 完全支持 | ⚠️ 仅 CLI 日志 |
+| Web 实时用量看板 | ✅ 完全支持 | ✅ 完全支持 | ✅ 完全支持 | ✅ 支持只读 Token 导出与跨机聚合 |
 | 后台守护进程 | ✅ systemd / server -d | ✅ 原生支持 (server -d) / 任务计划程序 | ⚠️ server -d / launchd | ❌ 不支持 |
 
 > Windows 原生环境与 Orca 客户端已获得全面支持，零额外第三方依赖（通过无须提权的 NTFS 目录联接、Win32 API、Sentinel 哨兵文件以及 Orca / Windows Terminal 原生集成）。macOS CLI 支持为实验性。桌面 GUI 客户端（Antigravity 2.0 / IDE）不在支持范围内 — 其凭据保存在系统钥匙串中，无法通过终端 `$HOME` 沙箱隔离。
@@ -210,7 +231,7 @@ agy-multi usage | dash [--csv] [--html PATH] [--json] # 终端用量概览与 HT
 - **macOS 终端**：实验性社区支持。
 
 ### 是否支持 Antigravity 桌面应用 / IDE？
-不支持，仅限 CLI — GUI 桌面端将凭据保存在系统钥匙串中，无法通过终端 `$HOME` 沙箱或进程信号进行控制。
+多账号沙箱隔离与自动接力仅限 CLI — GUI 桌面端将凭据保存在系统钥匙串中，无法通过终端 `$HOME` 沙箱或进程信号进行控制。但 **只读 Token 用量分析与跨主机聚合**（`agy-multi peer export` / `GET /api/usage/export`）已支持自动读取本地 Antigravity Desktop / IDE 的 SQLite 会话日志（`~/.gemini/antigravity/conversations/*.db`），可将其消耗完整纳入看板趋势统计。
 
 ### 如果所有账号配额都耗尽了怎么办？
 由兜底策略决定：`pause`（默认）会打印最早重置的账号倒计时并自动挂起等待唤醒；`burn_buffer` 则会继续消耗预留缓冲直至触发 429。

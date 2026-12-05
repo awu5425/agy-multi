@@ -124,13 +124,31 @@ agy-multi serve --host 0.0.0.0 --port 8989 --token YOUR_SECURE_TOKEN  # LAN / ne
 - **Quota at a glance (official order alignment)** — strictly adheres to official Google Antigravity order: **5-Hour rolling quota first**, followed by **Weekly quota second** with second-precision reset countdowns; 🧠 Claude & GPT weekly bars with exhaustion alerts.
 - **High-density compact layout** — reset countdown pill (`.quota-cd-pill`) is cleanly merged inside the quota meter container (`.quota-meter`), eliminating redundant vertical height.
 - **Low quota warning indicator** — accounts with weekly quota < 20% display a noticeable yellow warning badge (`LOW_WEEKLY`), providing early warning while remaining eligible for relay fallback.
-- **Token analytics** — trend curves with Total / Read·Write·Cache / Thinking·Output views, linear↔log scale, GitHub-style daily calendar with hover breakdowns (Prompt / Thinking / Output / requests).
+- **Token analytics** — trend curves with Total / By Model / Read·Write·Cache / Thinking·Output views, linear↔log scale, GitHub-style daily calendar with hover breakdowns (Prompt / Thinking / Output / By Host / requests).
+- **Multi-host usage aggregation (active pull)** — aggregate token usage from other machines (Windows / macOS / Linux running Antigravity Desktop, IDE, or CLI) over LAN, Tailscale, WireGuard, or SSH tunnels into one unified dashboard with per-host tabs and hover breakdowns.
 - **One-click relay** — hit 🚀 Relay on any session card to move it immediately.
 - **Settings modal** — reserve-buffer slider (0–50%, 0.5% steps), auto-takeover toggle, instant persistence.
 - **Relay lifecycle diagram** — full-screen flowchart of the 5-phase handover.
 - **Terminal fallback** — `agy-multi usage`, plus `--csv`, `--html`, `--json` static exports.
 
-> 🔐 **Security**: localhost-only by default; on any non-loopback bind every endpoint (including GET) requires auth — an admin token is auto-generated and printed if you forget `--token`. OAuth token files are `0600`, directories `0700`.
+### Multi-host usage aggregation (Desktop + CLI)
+
+If your accounts are also consumed on another host (for example, Antigravity Desktop on a Windows PC), you can pull its local token analytics into your primary dashboard without sharing credentials or conversation text:
+
+```bash
+# 1. On the remote host (e.g. Windows PC running Antigravity Desktop / CLI):
+agy-multi peer export                                              # preview detected Desktop / IDE / CLI stats
+agy-multi serve --host <PEER_IP> --port 8989 --token <TOKEN> -d    # bind to LAN / Tailscale IP in background
+
+# 2. On your primary dashboard host:
+agy-multi peer add win-pc http://<PEER_IP>:8989 --label "Windows PC" --token <TOKEN>
+agy-multi peer sync                                                # force an immediate pull anytime
+```
+
+- **Read-only & privacy-safe**: `GET /api/usage/export` scans local SQLite logs read-only (`?mode=ro`, mtime/WAL cached) and exports only aggregated daily token/model counters — never conversation contents, never OAuth tokens, and never calls external APIs.
+- **Sleep & offline resilient**: The hub caches each peer's latest snapshot atomically on disk (`0600`), seamlessly preserving historical heatmaps and curves when a desktop PC sleeps or shuts down while decaying stale 5-hour windows automatically.
+
+> 🔐 **Security**: localhost-only by default; on any non-loopback bind every endpoint (including GET) requires auth — an admin token is auto-generated and printed if you forget `--token`. OAuth token files and remote peer caches are `0600`, directories `0700`. Peer tokens are always redacted from `/api/usage`, `/api/peers`, `/api/config`, and rendered HTML.
 
 ---
 
@@ -172,6 +190,9 @@ agy-multi creds [--save]              # inspect or auto-discover & save OAuth cr
 agy-multi server [-d] [--status] [--stop] # dashboard server (supports background daemon on Linux & Windows)
                                            # Note: Tailscale CGNAT (100.64.0.0/10) is auto-trusted.
                                            # For MagicDNS (*.ts.net), set AGY_MULTI_TAILNET=your-tailnet.ts.net
+agy-multi peer add <id> <url> [--label L] [--token T] # register a remote peer for active pull aggregation
+agy-multi peer list | sync [id] | remove <id>         # inspect, force-sync, or remove remote peers
+agy-multi peer export [--json]                        # preview local Desktop / IDE / CLI usage export
 agy-multi usage | dash [--csv] [--html PATH] [--json] # CLI summary & HTML dashboard (alias dash)
 ```
 
@@ -187,7 +208,7 @@ agy-multi usage | dash [--csv] [--html PATH] [--json] # CLI summary & HTML dashb
 | 5H quota watchdog & relay | ✅ Full | ✅ Full (Sentinel file IPC) | ⚠️ Basic | ❌ |
 | Orca Client pane split & auto-rename | ✅ Full | ✅ Full (`orca terminal rename / split`) | ✅ Full | — |
 | Windows Terminal split-pane | — | ✅ Full (`agy-multi wt / split`) | — | — |
-| Web dashboard | ✅ Full | ✅ Full | ✅ Full | ⚠️ CLI logs only |
+| Web dashboard | ✅ Full | ✅ Full | ✅ Full | ✅ Read-only token export & pull |
 | Background daemon | ✅ systemd / server -d | ✅ Native (server -d) / Task Scheduler | ⚠️ server -d / launchd | ❌ |
 
 > Windows native and Orca client environments are fully supported with zero external dependencies (utilizing unprivileged NTFS junctions, Win32 API, Sentinel IPC, and Orca / Windows Terminal integration). macOS CLI support is experimental. Desktop GUI apps (Antigravity 2.0 / IDE) are out of scope — they keep secrets in OS keychains and can't be sandboxed via `$HOME`.
@@ -209,7 +230,7 @@ Because you'd lose workspace state and conversation context — and two concurre
 - **macOS terminal**: Experimental community support.
 
 ### What about the Antigravity desktop app / IDE?
-Not supported, CLI only — GUI apps store secrets in OS keychains and can't be controlled via terminal `$HOME` sandboxing or process signals.
+Account sandboxing and auto-relay are CLI-only — GUI apps store secrets in OS keychains and can't be controlled via terminal `$HOME` sandboxing or process signals. However, **read-only token usage analytics and multi-host aggregation** (`agy-multi peer export` / `GET /api/usage/export`) automatically read local Antigravity Desktop and IDE SQLite conversation logs (`~/.gemini/antigravity/conversations/*.db`) so their consumption is reflected accurately in your dashboard trends.
 
 ### What if every account is out of quota?
 The fallback policy decides: `pause` (default) prints the exact countdown to the earliest reset and auto-wakes; `burn_buffer` spends the reserve down to the 429.
