@@ -347,6 +347,17 @@ def _init_calendar_range(current_ts: float) -> Dict[str, Dict[str, Any]]:
     return cal
 
 
+def _init_today_hourly(current_ts: float) -> Dict[str, Dict[str, Any]]:
+    today_str = datetime.fromtimestamp(current_ts).strftime("%Y-%m-%d")
+    hourly: Dict[str, Dict[str, Any]] = {}
+    for h in range(24):
+        h_str = f"{h:02d}:00"
+        bucket = _empty_stats_bucket(date_str=f"{today_str} {h_str}")
+        bucket["hour"] = h_str
+        hourly[h_str] = bucket
+    return hourly
+
+
 def _db_file_signature(db_path: Path) -> tuple[int, int, int, int]:
     st = db_path.stat()
     wal_path = Path(str(db_path) + "-wal")
@@ -450,7 +461,9 @@ def scan_conversations_dir(
         d_str = (datetime.fromtimestamp(current_ts) - timedelta(days=6 - i)).strftime("%Y-%m-%d")
         daily_stats[d_str] = _empty_stats_bucket()
 
+    today_str = datetime.fromtimestamp(current_ts).strftime("%Y-%m-%d")
     calendar_stats = _init_calendar_range(current_ts)
+    today_hourly = _init_today_hourly(current_ts)
     conversations_list = []
     conversation_count = 0
 
@@ -485,9 +498,10 @@ def scan_conversations_dir(
                 convo_output += out_tok
                 convo_models[m_family] = convo_models.get(m_family, 0) + tot_tok
 
-                d_key = datetime.fromtimestamp(ts).strftime("%Y-%m-%d") if ts else ""
+                dt = datetime.fromtimestamp(ts) if ts else None
+                d_key = dt.strftime("%Y-%m-%d") if dt else ""
                 if include_conversations:
-                    dt_str = datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S") if ts else "-"
+                    dt_str = dt.strftime("%Y-%m-%d %H:%M:%S") if dt else "-"
                     convo_steps.append({
                         "step_idx": idx,
                         "timestamp": ts,
@@ -520,6 +534,17 @@ def scan_conversations_dir(
                     cal_day["output_tokens"] += out_tok
                     cal_day["total_tokens"] += tot_tok
                     cal_day["models"][m_family] = cal_day["models"].get(m_family, 0) + tot_tok
+
+                if dt is not None and d_key == today_str:
+                    h_bucket = today_hourly[f"{dt.hour:02d}:00"]
+                    h_bucket["requests"] += 1
+                    h_bucket["prompt_tokens"] += p_tok
+                    h_bucket["candidate_tokens"] += c_tok
+                    h_bucket["cached_tokens"] += cached_tok
+                    h_bucket["thinking_tokens"] += th_tok
+                    h_bucket["output_tokens"] += out_tok
+                    h_bucket["total_tokens"] += tot_tok
+                    h_bucket["models"][m_family] = h_bucket["models"].get(m_family, 0) + tot_tok
 
                 if ts >= window_7d_threshold:
                     stats_7d["requests"] += 1
@@ -606,13 +631,13 @@ def scan_conversations_dir(
         stats_7d["next_reset_seconds"] = 0
         stats_7d["full_reset_seconds"] = 0
 
-    today_str = datetime.fromtimestamp(current_ts).strftime("%Y-%m-%d")
     return {
         "stats_5h": stats_5h,
         "stats_7d": stats_7d,
         "stats_all": stats_all,
         "daily_stats": daily_stats,
         "calendar_stats": calendar_stats,
+        "today_hourly": today_hourly,
         "today_stats": calendar_stats.get(today_str, _empty_stats_bucket(date_str=today_str)),
         "conversations": conversations_list,
         "conversation_count": conversation_count,
@@ -1449,6 +1474,7 @@ def get_profile_usage(profile: Dict[str, Any], current_ts: Optional[float] = Non
     stats_all = scanned["stats_all"]
     daily_stats = scanned["daily_stats"]
     calendar_stats = scanned["calendar_stats"]
+    today_hourly = scanned["today_hourly"]
     conversations_list = scanned["conversations"]
 
     # Fetch Official Quota from Google Antigravity Prediction Service
@@ -1668,6 +1694,7 @@ def get_profile_usage(profile: Dict[str, Any], current_ts: Optional[float] = Non
         "stats_all": stats_all,
         "daily_stats": daily_stats,
         "calendar_stats": calendar_stats,
+        "today_hourly": today_hourly,
         "today_stats": calendar_stats.get(datetime.fromtimestamp(current_ts).strftime("%Y-%m-%d"), {
             "date": datetime.fromtimestamp(current_ts).strftime("%Y-%m-%d"),
             "requests": 0,
@@ -1734,6 +1761,7 @@ def collect_host_usage_export(
         "stats_all": _empty_stats_bucket(),
     }
     totals_calendar = _init_calendar_range(current_ts)
+    totals_today_hourly = _init_today_hourly(current_ts)
 
     for source_id, kind, label, email, data_dir in candidates:
         convos_dir = data_dir / "conversations"
@@ -1761,6 +1789,9 @@ def collect_host_usage_export(
         for d_str, d_stat in scanned["calendar_stats"].items():
             if d_str in totals_calendar:
                 _add_stats_bucket(totals_calendar[d_str], d_stat)
+        for h_str, h_stat in scanned["today_hourly"].items():
+            if h_str in totals_today_hourly:
+                _add_stats_bucket(totals_today_hourly[h_str], h_stat)
 
         sources.append({
             "source_id": source_id,
@@ -1793,6 +1824,7 @@ def collect_host_usage_export(
         "sources": sources,
         "totals": totals,
         "totals_calendar": totals_calendar,
+        "totals_today_hourly": totals_today_hourly,
     }
 
 
@@ -1821,6 +1853,7 @@ def _build_peer_view(
     """Normalize a remote peer snapshot onto the current time window with stale 5h/7d decay."""
     today_str = datetime.fromtimestamp(current_ts).strftime("%Y-%m-%d")
     cal = _init_calendar_range(current_ts)
+    today_hourly = _init_today_hourly(current_ts)
     stats_5h = _empty_stats_bucket()
     stats_7d = _empty_stats_bucket()
     stats_all = _empty_stats_bucket()
@@ -1836,6 +1869,12 @@ def _build_peer_view(
             for d_str, d_stat in raw_cal.items():
                 if d_str in cal:
                     _add_stats_bucket(cal[d_str], d_stat)
+
+        raw_hourly = payload.get("totals_today_hourly")
+        if payload.get("today_date") == today_str and isinstance(raw_hourly, dict):
+            for h_str, h_stat in raw_hourly.items():
+                if h_str in today_hourly:
+                    _add_stats_bucket(today_hourly[h_str], h_stat)
 
         raw_totals = payload.get("totals") if isinstance(payload.get("totals"), dict) else {}
         _add_stats_bucket(stats_all, raw_totals.get("stats_all"))
@@ -1888,6 +1927,7 @@ def _build_peer_view(
             "today": today_stats,
         },
         "calendar_stats": cal,
+        "today_hourly": today_hourly,
         "today_stats": today_stats,
     }
 
@@ -2006,6 +2046,7 @@ def get_all_usage(
         "exhausted_accounts": 0,
     }
     local_totals_calendar = _init_calendar_range(current_ts)
+    local_totals_today_hourly = _init_today_hourly(current_ts)
 
     if profiles:
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(profiles))) as ex:
@@ -2030,6 +2071,9 @@ def get_all_usage(
         for d_str, d_stat in u.get("calendar_stats", {}).items():
             if d_str in local_totals_calendar:
                 _add_stats_bucket(local_totals_calendar[d_str], d_stat)
+        for h_str, h_stat in u.get("today_hourly", {}).items():
+            if h_str in local_totals_today_hourly:
+                _add_stats_bucket(local_totals_today_hourly[h_str], h_stat)
 
     today_str = datetime.fromtimestamp(current_ts).strftime("%Y-%m-%d")
     local_totals["today"] = local_totals_calendar.get(today_str, _empty_stats_bucket(date_str=today_str))
@@ -2048,6 +2092,10 @@ def get_all_usage(
     totals_calendar = _init_calendar_range(current_ts)
     for d_str, d_stat in local_totals_calendar.items():
         _add_stats_bucket(totals_calendar[d_str], d_stat)
+
+    totals_today_hourly = _init_today_hourly(current_ts)
+    for h_str, h_stat in local_totals_today_hourly.items():
+        _add_stats_bucket(totals_today_hourly[h_str], h_stat)
 
     remote_peers_data = []
     if include_remote and hasattr(manager, "list_remote_peers"):
@@ -2072,18 +2120,24 @@ def get_all_usage(
                 for d_str, d_stat in (pv.get("calendar_stats") or {}).items():
                     if d_str in totals_calendar:
                         _add_stats_bucket(totals_calendar[d_str], d_stat)
+                for h_str, h_stat in (pv.get("today_hourly") or {}).items():
+                    if h_str in totals_today_hourly:
+                        _add_stats_bucket(totals_today_hourly[h_str], h_stat)
 
     totals["today"] = totals_calendar.get(today_str, _empty_stats_bucket(date_str=today_str))
 
     return {
         "generated_at": datetime.fromtimestamp(current_ts).strftime("%Y-%m-%d %H:%M:%S"),
         "today_date": today_str,
+        "current_hour": datetime.fromtimestamp(current_ts).hour,
         "timestamp": current_ts,
         "accounts": accounts_usage,
         "totals": totals,
         "totals_calendar": totals_calendar,
+        "totals_today_hourly": totals_today_hourly,
         "local_totals": local_totals,
         "local_totals_calendar": local_totals_calendar,
+        "local_totals_today_hourly": local_totals_today_hourly,
         "remote_peers": remote_peers_data,
         "config": config,
     }
@@ -4075,6 +4129,7 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
                 <button class="range-btn" id="btn-scale-log" onclick="setTrendScale('log', this)">对数</button>
               </div>
               <div class="range-selector" id="trend-range-selector">
+                <button class="range-btn" id="btn-trend-today" onclick="setTrendRange('today', this)">今日按时</button>
                 <button class="range-btn" id="btn-trend-7d" onclick="setTrendRange('7d', this)">近7天</button>
                 <button class="range-btn" id="btn-trend-14d" onclick="setTrendRange('14d', this)">近14天</button>
                 <button class="range-btn active" id="btn-trend-sep" onclick="setTrendRange('sep', this)">9月至今</button>
@@ -4197,6 +4252,7 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
         rangeCurrent: "本周 (当前列)",
         range4w: "近4周",
         rangeAll: "全部",
+        rangeTodayHourly: "今日按时",
         range7d: "近7天",
         range14d: "近14天",
         rangeSep: "9月至今",
@@ -4216,6 +4272,8 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
         totalCalls: "总调用:",
         peakDay: "最高单日:",
         dailyAvg: "日均消耗:",
+        peakHour: "峰值时段:",
+        hourlyAvg: "时均消耗:",
         detailTitle: "近期会话与 Token 详细明细",
         allAccTab: "全部账号",
         thAccount: "账号",
@@ -4308,8 +4366,10 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
         exactReleaseTime: "预计精确释放时间: ",
         localTimeSuffix: " (本地时间)",
         todayDot: "今日: ",
+        nowDot: "当前: ",
         dayUnit: "天 ",
         todaySubLabel: "今日",
+        nowSubLabel: "当前",
         policyBtn: "接管策略",
         configBtn: "接管设置",
         policyModalTitle: "📖 多账号接管策略与生命周期流程图",
@@ -4407,6 +4467,7 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
         rangeCurrent: "Week",
         range4w: "4W",
         rangeAll: "All",
+        rangeTodayHourly: "Today 1H",
         range7d: "7D",
         range14d: "14D",
         rangeSep: "Sep",
@@ -4426,6 +4487,8 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
         totalCalls: "Calls:",
         peakDay: "Peak:",
         dailyAvg: "Daily Avg:",
+        peakHour: "Peak Hour:",
+        hourlyAvg: "Hourly Avg:",
         detailTitle: "Recent Conversations & Detailed Token Usage",
         allAccTab: "All Accounts",
         thAccount: "Account",
@@ -4540,8 +4603,10 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
         exactReleaseTime: "Estimated Exact Reset Time: ",
         localTimeSuffix: " (Local Time)",
         todayDot: "Today: ",
+        nowDot: "Now: ",
         dayUnit: "d ",
         todaySubLabel: "Today",
+        nowSubLabel: "Now",
         policyBtn: "Policy Guide",
         configBtn: "Settings",
         policyModalTitle: "📖 Multi-Account Relay & Lifecycle Policy",
@@ -4665,6 +4730,7 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
       setEl('btn-range-all', t('rangeAll'));
 
       setEl('txt-trend-title', t('trendTitle'));
+      setEl('btn-trend-today', t('rangeTodayHourly'));
       setEl('btn-trend-7d', t('range7d'));
       setEl('btn-trend-14d', t('range14d'));
       setEl('btn-trend-sep', t('rangeSep'));
@@ -5512,25 +5578,30 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
     function resolveActivitySource(accountName) {{
       const todayDate = data.today_date || new Date().toISOString().slice(0, 10);
       let sourceCalendar = {{}};
+      let sourceTodayHourly = {{}};
       let todayStat = {{ total_tokens: 0, requests: 0 }};
 
       if (accountName === 'all') {{
         sourceCalendar = data.totals_calendar || {{}};
+        sourceTodayHourly = data.totals_today_hourly || {{}};
         todayStat = (data.totals && data.totals.today) ? data.totals.today : (sourceCalendar[todayDate] || todayStat);
       }} else if (accountName === 'local') {{
         sourceCalendar = data.local_totals_calendar || data.totals_calendar || {{}};
+        sourceTodayHourly = data.local_totals_today_hourly || data.totals_today_hourly || {{}};
         todayStat = (data.local_totals && data.local_totals.today) ? data.local_totals.today : (sourceCalendar[todayDate] || todayStat);
       }} else if (String(accountName || '').startsWith('peer:')) {{
         const pid = String(accountName).slice(5);
         const peer = (data.remote_peers || []).find(p => p.id === pid);
         sourceCalendar = peer ? (peer.calendar_stats || {{}}) : {{}};
+        sourceTodayHourly = peer ? (peer.today_hourly || {{}}) : {{}};
         todayStat = (peer && peer.today_stats) ? peer.today_stats : (sourceCalendar[todayDate] || todayStat);
       }} else {{
         const acc = (data.accounts || []).find(a => a.name === accountName);
         sourceCalendar = acc ? (acc.calendar_stats || {{}}) : {{}};
+        sourceTodayHourly = acc ? (acc.today_hourly || {{}}) : {{}};
         todayStat = (acc && acc.today_stats) ? acc.today_stats : (sourceCalendar[todayDate] || todayStat);
       }}
-      return {{ sourceCalendar, todayStat, todayDate }};
+      return {{ sourceCalendar, sourceTodayHourly, todayStat, todayDate }};
     }}
 
     function switchAccountView(accountName, clickedBtn) {{
@@ -5697,24 +5768,55 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
     // Token Trend Curve Chart Renderer
     // ==========================================
     function renderTrendChart(accountName, rangeKey) {{
-      const {{ sourceCalendar, todayStat, todayDate }} = resolveActivitySource(accountName);
+      const {{ sourceCalendar, sourceTodayHourly, todayStat, todayDate }} = resolveActivitySource(accountName);
+      const isHourly = (rangeKey === 'today');
+      const rawCurrentHour = (typeof data.current_hour === 'number') ? data.current_hour : new Date().getHours();
+      const currentHour = Math.max(0, Math.min(23, rawCurrentHour));
+      const currentHourKey = String(currentHour).padStart(2, '0') + ':00';
 
-      const allDays = Object.values(sourceCalendar);
-      if (!allDays.length) return;
+      let chartDays = [];
+      if (isHourly) {{
+        const allHours = [];
+        let lastNonZeroHour = 0;
+        for (let h = 0; h < 24; h++) {{
+          const hKey = String(h).padStart(2, '0') + ':00';
+          const bucket = (sourceTodayHourly && sourceTodayHourly[hKey]) ? sourceTodayHourly[hKey] : {{
+            date: `${{todayDate}} ${{hKey}}`,
+            hour: hKey,
+            requests: 0,
+            prompt_tokens: 0,
+            candidate_tokens: 0,
+            cached_tokens: 0,
+            thinking_tokens: 0,
+            output_tokens: 0,
+            total_tokens: 0,
+            models: {{}},
+          }};
+          const normalized = Object.assign({{ date: `${{todayDate}} ${{hKey}}`, hour: hKey }}, bucket);
+          if ((normalized.total_tokens || 0) > 0) lastNonZeroHour = h;
+          allHours.push(normalized);
+        }}
+        const endHour = Math.max(currentHour, lastNonZeroHour);
+        chartDays = allHours.slice(0, endHour + 1);
+      }} else {{
+        const allDays = Object.values(sourceCalendar);
+        if (!allDays.length) return;
 
-      let chartDays = allDays;
-      if (rangeKey === '7d') {{
-        chartDays = allDays.slice(-7);
-      }} else if (rangeKey === '14d') {{
-        chartDays = allDays.slice(-14);
-      }} else if (rangeKey === 'sep') {{
-        chartDays = allDays.filter(d => d.date >= '2026-09-01');
+        chartDays = allDays;
+        if (rangeKey === '7d') {{
+          chartDays = allDays.slice(-7);
+        }} else if (rangeKey === '14d') {{
+          chartDays = allDays.slice(-14);
+        }} else if (rangeKey === 'sep') {{
+          chartDays = allDays.filter(d => d.date >= '2026-09-01');
+        }}
       }}
+      if (!chartDays.length) return;
 
-      const totalTok = chartDays.reduce((sum, d) => sum + d.total_tokens, 0);
-      const totalReq = chartDays.reduce((sum, d) => sum + d.requests, 0);
+      const totalTok = chartDays.reduce((sum, d) => sum + (d.total_tokens || 0), 0);
+      const totalReq = chartDays.reduce((sum, d) => sum + (d.requests || 0), 0);
       const avgTok = chartDays.length ? Math.round(totalTok / chartDays.length) : 0;
-      const maxDay = chartDays.reduce((prev, curr) => (curr.total_tokens > prev.total_tokens ? curr : prev), {{ total_tokens: 0, date: '-' }});
+      const maxDay = chartDays.reduce((prev, curr) => ((curr.total_tokens || 0) > (prev.total_tokens || 0) ? curr : prev), {{ total_tokens: 0, date: '-', hour: '-' }});
 
       const MODEL_COLORS = {{
         'Gemini 4 Neon': '#2dd4bf',
@@ -5762,22 +5864,36 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
               </div>
             `;
           }});
-          modelChips += `
-            <div class="metric-chip">${{t('rangeTotal')}} <strong>${{formatNumber(totalTok)}}</strong></div>
-            <div class="metric-chip">${{t('dailyAvg')}} <strong>${{formatNumber(avgTok)}}</strong></div>
-          `;
+          const tailSummaryChips = isHourly
+            ? `
+              <div class="metric-chip">${{t('peakHour')}} <strong>${{formatNumber(maxDay.total_tokens)}}</strong> <span class="chip-sub">(${{maxDay.total_tokens > 0 ? (maxDay.hour || '-') : '-'}})</span></div>
+              <div class="metric-chip">${{t('hourlyAvg')}} <strong>${{formatNumber(avgTok)}}</strong></div>
+            `
+            : `
+              <div class="metric-chip">${{t('rangeTotal')}} <strong>${{formatNumber(totalTok)}}</strong></div>
+              <div class="metric-chip">${{t('dailyAvg')}} <strong>${{formatNumber(avgTok)}}</strong></div>
+            `;
+          modelChips += tailSummaryChips;
           footer.innerHTML = modelChips;
         }} else {{
           const todayPrompt = todayStat.prompt_tokens || 0;
           const todayCached = todayStat.cached_tokens || 0;
           const todayOut = (todayStat.candidate_tokens || 0) || ((todayStat.thinking_tokens || 0) + (todayStat.output_tokens || 0));
+          const tailSummaryChips = isHourly
+            ? `
+              <div class="metric-chip">${{t('peakHour')}} <strong>${{formatNumber(maxDay.total_tokens)}}</strong> <span class="chip-sub">(${{maxDay.total_tokens > 0 ? (maxDay.hour || '-') : '-'}})</span></div>
+              <div class="metric-chip">${{t('hourlyAvg')}} <strong>${{formatNumber(avgTok)}}</strong></div>
+            `
+            : `
+              <div class="metric-chip">${{t('rangeTotal')}} <strong>${{formatNumber(totalTok)}}</strong></div>
+              <div class="metric-chip">${{t('dailyAvg')}} <strong>${{formatNumber(avgTok)}}</strong></div>
+            `;
           footer.innerHTML = `
             <div class="metric-chip highlight-cyan">${{t('todayUsage')}} <strong>${{formatNumber(todayStat.total_tokens)}}</strong> <span class="chip-sub">(${{todayStat.requests}}${{t('unitTimes')}})</span></div>
             <div class="metric-chip" style="border-color:rgba(56,189,248,0.35)">读 <strong>${{formatNumber(todayPrompt)}}</strong></div>
             <div class="metric-chip" style="border-color:rgba(168,85,247,0.35)">缓存 <strong>${{formatNumber(todayCached)}}</strong></div>
             <div class="metric-chip" style="border-color:rgba(52,211,153,0.35)">写 <strong>${{formatNumber(todayOut)}}</strong></div>
-            <div class="metric-chip">${{t('rangeTotal')}} <strong>${{formatNumber(totalTok)}}</strong></div>
-            <div class="metric-chip">${{t('dailyAvg')}} <strong>${{formatNumber(avgTok)}}</strong></div>
+            ${{tailSummaryChips}}
           `;
         }}
       }}
@@ -5969,19 +6085,34 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
       const yTop = padT;
 
       let xLabelsSvg = '';
-      const step = Math.max(1, Math.floor(chartDays.length / 5));
-      chartDays.forEach((d, i) => {{
-        const isToday = (d.date === todayDate);
-        if (isToday) {{
+      if (isHourly) {{
+        const step = Math.max(1, Math.ceil((chartDays.length - 1) / 5));
+        const highlightIdx = chartDays.findIndex(item => item.hour === currentHourKey);
+        chartDays.forEach((d, i) => {{
+          const isHighlight = (d.hour === currentHourKey);
           const pt = points[i];
-          const label = d.date.slice(5); // MM-DD
-          xLabelsSvg += `<text x="${{pt.x}}" y="${{yBottom + 16}}" fill="#06b6d4" font-weight="700" font-size="9" font-family="'JetBrains Mono', monospace" text-anchor="middle">${{label}}(${{t('todaySubLabel')}})</text>`;
-        }} else if (i % step === 0 || i === chartDays.length - 1) {{
-          const pt = points[i];
-          const label = d.date.slice(5); // MM-DD
-          xLabelsSvg += `<text x="${{pt.x}}" y="${{yBottom + 16}}" fill="#64748b" font-size="9" font-family="'JetBrains Mono', monospace" text-anchor="middle">${{label}}</text>`;
-        }}
-      }});
+          if (isHighlight) {{
+            const anchor = pt.x > (svgW - 35) ? 'end' : (pt.x < 55 ? 'start' : 'middle');
+            xLabelsSvg += `<text x="${{pt.x}}" y="${{yBottom + 16}}" fill="#06b6d4" font-weight="700" font-size="9" font-family="'JetBrains Mono', monospace" text-anchor="${{anchor}}">${{d.hour}}(${{t('nowSubLabel')}})</text>`;
+          }} else if ((i % step === 0 || i === chartDays.length - 1) && (highlightIdx < 0 || Math.abs(i - highlightIdx) >= Math.max(1, Math.ceil(step / 2)))) {{
+            xLabelsSvg += `<text x="${{pt.x}}" y="${{yBottom + 16}}" fill="#64748b" font-size="9" font-family="'JetBrains Mono', monospace" text-anchor="middle">${{d.hour}}</text>`;
+          }}
+        }});
+      }} else {{
+        const step = Math.max(1, Math.floor(chartDays.length / 5));
+        chartDays.forEach((d, i) => {{
+          const isToday = (d.date === todayDate);
+          if (isToday) {{
+            const pt = points[i];
+            const label = d.date.slice(5); // MM-DD
+            xLabelsSvg += `<text x="${{pt.x}}" y="${{yBottom + 16}}" fill="#06b6d4" font-weight="700" font-size="9" font-family="'JetBrains Mono', monospace" text-anchor="middle">${{label}}(${{t('todaySubLabel')}})</text>`;
+          }} else if (i % step === 0 || i === chartDays.length - 1) {{
+            const pt = points[i];
+            const label = d.date.slice(5); // MM-DD
+            xLabelsSvg += `<text x="${{pt.x}}" y="${{yBottom + 16}}" fill="#64748b" font-size="9" font-family="'JetBrains Mono', monospace" text-anchor="middle">${{label}}</text>`;
+          }}
+        }});
+      }}
 
       let yLabelsSvg = '';
       if (currentTrendScale === 'log') {{
@@ -6002,13 +6133,14 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
       let circlesSvg = '';
       let todayBadgeSvg = '';
       points.forEach(p => {{
-        const isToday = (p.d.date === todayDate);
+        const isHighlight = isHourly ? (p.d.hour === currentHourKey) : (p.d.date === todayDate);
         const hasData = (p.d.total_tokens > 0);
         const mDataAttr = encodeURIComponent(JSON.stringify(p.d.models || {{}}));
-        if (isToday) {{
+        const hourAttr = isHourly ? ` data-hour="${{p.d.hour || ''}}"` : '';
+        if (isHighlight) {{
           circlesSvg += `
             <circle cx="${{p.x}}" cy="${{p.yTotal}}" r="5" fill="#06b6d4" stroke="#ffffff" stroke-width="2" class="trend-point today-point"
-                    data-date="${{p.d.date}}"
+                    data-date="${{p.d.date}}"${{hourAttr}}
                     data-tokens="${{p.d.total_tokens}}"
                     data-reqs="${{p.d.requests}}"
                     data-prompt="${{p.d.prompt_tokens}}"
@@ -6027,12 +6159,12 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
           const textAnchor = p.x > (svgW - 70) ? 'end' : (p.x < 70 ? 'start' : 'middle');
           const badgeY = Math.max(14, p.yTotal - 10);
           todayBadgeSvg = `
-            <text x="${{badgeX}}" y="${{badgeY}}" fill="#06b6d4" font-size="10" font-weight="700" font-family="'JetBrains Mono', monospace" text-anchor="${{textAnchor}}" filter="url(#glow)">${{t('todayDot')}}${{formatNumber(p.d.total_tokens)}}</text>
+            <text x="${{badgeX}}" y="${{badgeY}}" fill="#06b6d4" font-size="10" font-weight="700" font-family="'JetBrains Mono', monospace" text-anchor="${{textAnchor}}" filter="url(#glow)">${{isHourly ? t('nowDot') : t('todayDot')}}${{formatNumber(p.d.total_tokens)}}</text>
           `;
         }} else if (hasData) {{
           circlesSvg += `
             <circle cx="${{p.x}}" cy="${{p.yTotal}}" r="4" fill="#38bdf8" stroke="#090d16" stroke-width="2" class="trend-point has-data"
-                    data-date="${{p.d.date}}"
+                    data-date="${{p.d.date}}"${{hourAttr}}
                     data-tokens="${{p.d.total_tokens}}"
                     data-reqs="${{p.d.requests}}"
                     data-prompt="${{p.d.prompt_tokens}}"
@@ -6050,7 +6182,7 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
         }} else {{
           circlesSvg += `
             <circle cx="${{p.x}}" cy="${{p.yTotal}}" r="2" fill="rgba(148, 163, 184, 0.35)" stroke="#090d16" stroke-width="1" class="trend-point no-data"
-                    data-date="${{p.d.date}}"
+                    data-date="${{p.d.date}}"${{hourAttr}}
                     data-tokens="${{p.d.total_tokens}}"
                     data-reqs="${{p.d.requests}}"
                     data-prompt="${{p.d.prompt_tokens}}"
@@ -6148,8 +6280,12 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
     const tooltip = document.getElementById('heatmap-tooltip');
     function showHeatmapTooltip(event, el) {{
       const d = el.getAttribute('data-date');
+      const hourKey = el.getAttribute('data-hour') || '';
+      const isHourly = Boolean(hourKey);
       const isToday = el.getAttribute('data-istoday') === '1';
-      const dateHeader = isToday ? `${{d}} <span style="color:var(--accent-cyan);font-weight:700">(${{t('todaySubLabel')}})</span>` : d;
+      const headerText = isHourly ? `${{d}}–${{hourKey.slice(0, 2)}}:59` : d;
+      const subLabel = isHourly ? t('nowSubLabel') : t('todaySubLabel');
+      const dateHeader = isToday ? `${{headerText}} <span style="color:var(--accent-cyan);font-weight:700">(${{subLabel}})</span>` : headerText;
       const tok = parseInt(el.getAttribute('data-tokens') || '0', 10);
       const req = parseInt(el.getAttribute('data-reqs') || '0', 10);
       const prompt = parseInt(el.getAttribute('data-prompt') || '0', 10);
@@ -6208,12 +6344,16 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
       let hostsHtml = '';
       if (currentAccount === 'all' && Array.isArray(data.remote_peers) && data.remote_peers.length > 0 && tok > 0) {{
         const hostRows = [];
-        const localDay = (data.local_totals_calendar && data.local_totals_calendar[d]) ? data.local_totals_calendar[d] : null;
+        const localDay = isHourly
+          ? ((data.local_totals_today_hourly && data.local_totals_today_hourly[hourKey]) ? data.local_totals_today_hourly[hourKey] : null)
+          : ((data.local_totals_calendar && data.local_totals_calendar[d]) ? data.local_totals_calendar[d] : null);
         if (localDay && localDay.total_tokens > 0) {{
           hostRows.push([t('localHostLabel'), localDay.total_tokens, '#38bdf8']);
         }}
         data.remote_peers.forEach(p => {{
-          const pDay = (p.calendar_stats && p.calendar_stats[d]) ? p.calendar_stats[d] : null;
+          const pDay = isHourly
+            ? ((p.today_hourly && p.today_hourly[hourKey]) ? p.today_hourly[hourKey] : null)
+            : ((p.calendar_stats && p.calendar_stats[d]) ? p.calendar_stats[d] : null);
           if (pDay && pDay.total_tokens > 0) {{
             hostRows.push([p.label || p.id, pDay.total_tokens, '#34d399']);
           }}

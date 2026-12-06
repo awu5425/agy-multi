@@ -371,3 +371,51 @@ def test_server_peers_endpoints_and_cli_peer_commands(tmp_path, monkeypatch):
     finally:
         pc_srv.shutdown()
         pc_srv.server_close()
+
+
+def test_remote_peer_today_hourly_merge_and_stale_day_isolation(tmp_path):
+    """Remote peer today_hourly merges into hub totals for today, but stale yesterday caches do not."""
+    from agy_multi.usage import _build_peer_view
+
+    today_dt = datetime(2026, 12, 6, 15, 0, 0)
+    today_ts = today_dt.timestamp()
+    ts_10 = int(datetime(2026, 12, 6, 10, 20, 0).timestamp())
+
+    pc_home = tmp_path / "pc_home"
+    _create_convo_db(
+        pc_home / ".gemini" / "antigravity" / "conversations" / "c_hour.db",
+        [(0, ts_10, 1200, 300, 500, 100, 200)],
+        model_name="gemini-4-neon-high",
+    )
+    pc_mgr = ProfileManager(base_dir=tmp_path / "pc_profiles")
+    pc_mgr.real_home = pc_home
+
+    exported = collect_host_usage_export(pc_mgr, current_ts=today_ts)
+    assert exported["totals_today_hourly"]["10:00"]["total_tokens"] == 2000
+    assert exported["totals_today_hourly"]["11:00"]["total_tokens"] == 0
+
+    peer_meta = {"id": "win-pc", "label": "Windows PC"}
+    # Same day -> hourly stats merged
+    view_same_day = _build_peer_view(
+        peer_meta,
+        payload=exported,
+        current_ts=today_ts,
+        status="online",
+        stale=False,
+        synced_at_ts=today_ts,
+    )
+    assert view_same_day["today_hourly"]["10:00"]["total_tokens"] == 2000
+
+    # Next day with stale snapshot -> yesterday's hourly data must NOT leak into new day's hourly buckets
+    next_day_ts = (today_dt + timedelta(days=1)).timestamp()
+    view_next_day = _build_peer_view(
+        peer_meta,
+        payload=exported,
+        current_ts=next_day_ts,
+        status="offline",
+        stale=True,
+        synced_at_ts=today_ts,
+    )
+    assert view_next_day["today_hourly"]["10:00"]["total_tokens"] == 0
+    assert sum(b["total_tokens"] for b in view_next_day["today_hourly"].values()) == 0
+

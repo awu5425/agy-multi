@@ -1605,6 +1605,108 @@ def test_cmd_usage_hides_argon_column_when_merged(tmp_path, monkeypatch, capsys)
     assert "Argon Wk Rem" in out_argon
 
 
+def test_today_hourly_aggregation_and_dashboard_rendering(tmp_path):
+    """Verify today's steps are bucketed per hour and rendered cleanly in the trend chart."""
+    import re
+    import shutil
+    import sqlite3
+    import subprocess
+    import tempfile
+    from datetime import datetime, timedelta
+    from agy_multi.usage import scan_conversations_dir, render_html_dashboard
+
+    def _varint(val: int) -> bytes:
+        out = bytearray()
+        while True:
+            b = val & 0x7F
+            val >>= 7
+            if val:
+                out.append(b | 0x80)
+            else:
+                out.append(b)
+                break
+        return bytes(out)
+
+    def _ld(field_num: int, payload: bytes) -> bytes:
+        return _varint((field_num << 3) | 2) + _varint(len(payload)) + payload
+
+    def _vf(field_num: int, val: int) -> bytes:
+        return _varint((field_num << 3) | 0) + _varint(val)
+
+    def _meta(ts: int, p: int, c: int, cached: int, th: int, out_tok: int) -> bytes:
+        return _ld(1, _vf(1, ts)) + _ld(
+            9,
+            _vf(2, p) + _vf(3, c) + _vf(5, cached) + _vf(9, th) + _vf(10, out_tok),
+        )
+
+    base_day = datetime(2026, 12, 6, 14, 30, 0)
+    current_ts = base_day.timestamp()
+    ts_09 = int(datetime(2026, 12, 6, 9, 15, 0).timestamp())
+    ts_09b = int(datetime(2026, 12, 6, 9, 45, 0).timestamp())
+    ts_14 = int(datetime(2026, 12, 6, 14, 5, 0).timestamp())
+    ts_yesterday = int((datetime(2026, 12, 6, 9, 0, 0) - timedelta(days=1)).timestamp())
+
+    convo_db = tmp_path / "conversations" / "hourly_test.db"
+    convo_db.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(convo_db))
+    conn.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB)")
+    conn.execute("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)")
+    conn.execute(
+        "INSERT INTO gen_metadata (idx, data) VALUES (?, ?)",
+        (0, _ld(1, _ld(19, b"gemini-4-neon-high"))),
+    )
+    conn.execute("INSERT INTO steps (idx, metadata) VALUES (?, ?)", (0, _meta(ts_yesterday, 5000, 100, 0, 0, 100)))
+    conn.execute("INSERT INTO steps (idx, metadata) VALUES (?, ?)", (1, _meta(ts_09, 1000, 200, 300, 120, 80)))
+    conn.execute("INSERT INTO steps (idx, metadata) VALUES (?, ?)", (2, _meta(ts_09b, 400, 100, 0, 40, 60)))
+    conn.execute("INSERT INTO steps (idx, metadata) VALUES (?, ?)", (3, _meta(ts_14, 2000, 500, 1000, 300, 200)))
+    conn.commit()
+    conn.close()
+
+    scanned = scan_conversations_dir(tmp_path, current_ts=current_ts, include_conversations=False)
+    hourly = scanned["today_hourly"]
+    assert len(hourly) == 24
+    assert hourly["09:00"]["hour"] == "09:00"
+    assert hourly["09:00"]["date"] == "2026-12-06 09:00"
+    assert hourly["09:00"]["requests"] == 2
+    assert hourly["09:00"]["total_tokens"] == 2000  # (1000+200+300) + (400+100+0)
+    assert hourly["09:00"]["models"]["Gemini 4 Neon"] == 2000
+    assert hourly["14:00"]["requests"] == 1
+    assert hourly["14:00"]["total_tokens"] == 3500
+    assert hourly["08:00"]["total_tokens"] == 0
+    assert hourly["15:00"]["total_tokens"] == 0
+    # Yesterday's step must not leak into today's hourly buckets
+    assert sum(b["total_tokens"] for b in hourly.values()) == 5500
+
+    html = render_html_dashboard({
+        "today_date": "2026-12-06",
+        "current_hour": 14,
+        "accounts": [],
+        "totals": {"stats_5h": {}, "stats_7d": {}, "stats_all": {}, "today": scanned["today_stats"]},
+        "totals_calendar": scanned["calendar_stats"],
+        "totals_today_hourly": hourly,
+        "local_totals_today_hourly": hourly,
+    })
+    assert 'id="btn-trend-today"' in html
+    assert "setTrendRange('today', this)" in html
+    assert "rangeTodayHourly" in html
+    assert "totals_today_hourly" in html
+
+    scripts = re.findall(r"<script>(.*?)</script>", html, re.DOTALL)
+    assert len(scripts) >= 1
+    node_bin = shutil.which("node")
+    if node_bin:
+        for script_content in scripts:
+            with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as tf:
+                tf.write(script_content)
+                tf_path = tf.name
+            try:
+                chk = subprocess.run([node_bin, "--check", tf_path], capture_output=True, text=True)
+                assert chk.returncode == 0, f"Script syntax error:\n{chk.stderr}"
+            finally:
+                Path(tf_path).unlink(missing_ok=True)
+
+
+
 
 
 
