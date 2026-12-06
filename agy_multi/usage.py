@@ -5,8 +5,12 @@ weekly usage, calendar heatmap) across all Antigravity profiles.
 """
 
 import os
+import re
 import sys
 import json
+import math
+import bisect
+import logging
 import sqlite3
 import socket
 import threading
@@ -23,19 +27,40 @@ from typing import Dict, Any, Optional
 
 from .utils import inspect_token_file, secure_write_json
 
+logger = logging.getLogger("agy_multi.usage")
+
+_DIGITS_RE = re.compile(r"\d+")
+_MIN_VALID_EPOCH = 946684800.0   # 2000-01-01 UTC
+_MAX_VALID_EPOCH = 4102444800.0  # 2100-01-01 UTC
+
+
+def _normalize_epoch_ts(raw_ts: Any) -> float:
+    """Normalize a step timestamp to UNIX seconds, tolerating ms epochs and rejecting corrupt values."""
+    if not isinstance(raw_ts, (int, float)) or isinstance(raw_ts, bool):
+        return 0.0
+    ts = float(raw_ts)
+    if math.isnan(ts) or math.isinf(ts) or ts <= 0:
+        return 0.0
+    if 1e11 <= ts < 1e14:
+        ts /= 1000.0
+    if _MIN_VALID_EPOCH <= ts <= _MAX_VALID_EPOCH:
+        return ts
+    return 0.0
+
 
 def decode_varint(data: bytes, pos: int):
     val = 0
     shift = 0
-    while True:
-        if pos >= len(data):
-            return val, pos
+    n = len(data)
+    while pos < n:
         b = data[pos]
         pos += 1
         val |= (b & 0x7F) << shift
         if not (b & 0x80):
-            break
+            return val, pos
         shift += 7
+        if shift >= 70:  # Guard against malformed >10-byte varints (64-bit max)
+            return val, n
     return val, pos
 
 
@@ -49,56 +74,98 @@ def get_next_monday_utc(current_ts: float) -> float:
     return next_monday.timestamp()
 
 
+_TOKEN_FIELD_MAP = {
+    1: "system_tokens",
+    2: "prompt_tokens",
+    3: "candidate_tokens",
+    5: "cached_tokens",
+    9: "thinking_tokens",
+    10: "output_tokens",
+}
+
+
 def parse_step_metadata(data: bytes) -> Dict[str, Any]:
     """Parses protobuf metadata blob from the steps table in conversation db."""
-    res = {}
+    res: Dict[str, Any] = {}
     pos = 0
-    while pos < len(data):
-        key, pos = decode_varint(data, pos)
+    n = len(data)
+    while pos < n:
+        b = data[pos]
+        if b < 0x80:
+            key = b
+            pos += 1
+        else:
+            key, pos = decode_varint(data, pos)
         field_num = key >> 3
         wire_type = key & 0x7
         if wire_type == 0:
-            val, pos = decode_varint(data, pos)
+            if pos < n and data[pos] < 0x80:
+                pos += 1
+            else:
+                _, pos = decode_varint(data, pos)
         elif wire_type == 2:
-            length, pos = decode_varint(data, pos)
-            val = data[pos:pos+length]
-            pos += length
+            if pos < n and data[pos] < 0x80:
+                length = data[pos]
+                pos += 1
+            else:
+                length, pos = decode_varint(data, pos)
+            end = pos + length
+            if end > n:
+                end = n
             if field_num == 1:  # Timestamp container
-                sub_pos = 0
-                while sub_pos < len(val):
-                    sub_k, sub_pos = decode_varint(val, sub_pos)
+                sub_pos = pos
+                while sub_pos < end:
+                    sb = data[sub_pos]
+                    if sb < 0x80:
+                        sub_k = sb
+                        sub_pos += 1
+                    else:
+                        sub_k, sub_pos = decode_varint(data, sub_pos)
                     fn = sub_k >> 3
                     wt = sub_k & 0x7
                     if wt == 0:
-                        v, sub_pos = decode_varint(val, sub_pos)
+                        v, sub_pos = decode_varint(data, sub_pos)
                         if fn == 1:
                             res["timestamp"] = v
                     elif wt == 2:
-                        length, sub_pos = decode_varint(val, sub_pos)
-                        sub_pos += length
+                        slen, sub_pos = decode_varint(data, sub_pos)
+                        sub_pos += slen
+                    elif wt == 1:
+                        sub_pos += 8
+                    elif wt == 5:
+                        sub_pos += 4
+                    else:
+                        break
             elif field_num == 9:  # Token usage container
-                sub_pos = 0
-                while sub_pos < len(val):
-                    sub_k, sub_pos = decode_varint(val, sub_pos)
+                sub_pos = pos
+                while sub_pos < end:
+                    sb = data[sub_pos]
+                    if sb < 0x80:
+                        sub_k = sb
+                        sub_pos += 1
+                    else:
+                        sub_k, sub_pos = decode_varint(data, sub_pos)
                     fn = sub_k >> 3
                     wt = sub_k & 0x7
                     if wt == 0:
-                        v, sub_pos = decode_varint(val, sub_pos)
-                        if fn == 1:
-                            res["system_tokens"] = v
-                        elif fn == 2:
-                            res["prompt_tokens"] = v
-                        elif fn == 3:
-                            res["candidate_tokens"] = v
-                        elif fn == 5:
-                            res["cached_tokens"] = v
-                        elif fn == 9:
-                            res["thinking_tokens"] = v
-                        elif fn == 10:
-                            res["output_tokens"] = v
+                        if sub_pos < end and data[sub_pos] < 0x80:
+                            v = data[sub_pos]
+                            sub_pos += 1
+                        else:
+                            v, sub_pos = decode_varint(data, sub_pos)
+                        mapped = _TOKEN_FIELD_MAP.get(fn)
+                        if mapped:
+                            res[mapped] = v
                     elif wt == 2:
-                        length, sub_pos = decode_varint(val, sub_pos)
-                        sub_pos += length
+                        slen, sub_pos = decode_varint(data, sub_pos)
+                        sub_pos += slen
+                    elif wt == 1:
+                        sub_pos += 8
+                    elif wt == 5:
+                        sub_pos += 4
+                    else:
+                        break
+            pos = end
         elif wire_type == 1:
             pos += 8
         elif wire_type == 5:
@@ -179,8 +246,7 @@ def extract_model_resolver(conn: sqlite3.Connection):
                                     try:
                                         txt = sbytes.decode("utf-8", errors="ignore")
                                         if "last_step_index" in txt:
-                                            import re
-                                            match = re.search(r"\d+", txt)
+                                            match = _DIGITS_RE.search(txt)
                                             if match:
                                                 last_idx = int(match.group(0))
                                     except Exception:
@@ -232,19 +298,25 @@ def extract_model_resolver(conn: sqlite3.Connection):
 
         if gen_models:
             default_family = gen_models[-1][2]
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("extract_model_resolver skipped gen_metadata: %s", exc)
+
+    # Pre-index by sorted (ref_idx, seq) for O(log G) bisect lookup instead of O(G) linear scan.
+    indexed = sorted(
+        ((l_idx if l_idx is not None else g_idx), seq, fam)
+        for seq, (g_idx, l_idx, fam) in enumerate(gen_models)
+    )
+    ref_indices = [item[0] for item in indexed]
+    ref_fams = [item[2] for item in indexed]
+    _bisect_right = bisect.bisect_right
 
     def get_model(s_idx: int) -> str:
-        if s_idx in mapping:
-            return mapping[s_idx]
-        chosen = None
-        for g_idx, l_idx, fam in gen_models:
-            ref_idx = l_idx if l_idx is not None else g_idx
-            if s_idx >= ref_idx:
-                chosen = fam
-        if chosen:
-            return chosen
+        fam = mapping.get(s_idx)
+        if fam is not None:
+            return fam
+        pos = _bisect_right(ref_indices, s_idx) - 1
+        if pos >= 0:
+            return ref_fams[pos]
         return default_family
 
     return get_model
@@ -285,6 +357,7 @@ _MISSING_OAUTH_CREDS_REASON = (
 )
 
 
+_QUOTA_CACHE_LOCK = threading.Lock()
 _QUOTA_CACHE: Dict[str, tuple[float, float, Dict[str, Any]]] = {}
 _QUOTA_CACHE_TTL = 30.0  # seconds
 
@@ -393,7 +466,7 @@ def _read_convo_db_steps(db_path: Path) -> list:
             usage = parse_step_metadata(raw_meta)
             if not usage or ("prompt_tokens" not in usage and "cached_tokens" not in usage):
                 continue
-            ts = usage.get("timestamp", 0)
+            ts = _normalize_epoch_ts(usage.get("timestamp", 0))
             p_tok = usage.get("prompt_tokens", 0)
             c_tok = usage.get("candidate_tokens", 0)
             cached_tok = usage.get("cached_tokens", 0)
@@ -402,7 +475,8 @@ def _read_convo_db_steps(db_path: Path) -> list:
             tot_tok = p_tok + c_tok + cached_tok
             m_family = get_model(idx)
             parsed_steps.append((idx, ts, p_tok, c_tok, cached_tok, th_tok, out_tok, tot_tok, m_family))
-    except Exception:
+    except Exception as exc:
+        logger.warning("Failed reading conversation DB %s: %s (using cached=%s)", db_path.name, exc, cached is not None)
         # On transient lock/WAL read error, preserve last known cached steps if available
         if cached is not None:
             return cached[1]
@@ -456,16 +530,55 @@ def scan_conversations_dir(
     timestamps_5h = []
     timestamps_7d = []
 
+    now_local = datetime.fromtimestamp(current_ts)
+    today_date_obj = now_local.date()
+    today_str = today_date_obj.strftime("%Y-%m-%d")
+
     daily_stats: Dict[str, Dict[str, Any]] = {}
     for i in range(7):
-        d_str = (datetime.fromtimestamp(current_ts) - timedelta(days=6 - i)).strftime("%Y-%m-%d")
+        d_str = (today_date_obj - timedelta(days=6 - i)).strftime("%Y-%m-%d")
         daily_stats[d_str] = _empty_stats_bucket()
 
-    today_str = datetime.fromtimestamp(current_ts).strftime("%Y-%m-%d")
     calendar_stats = _init_calendar_range(current_ts)
     today_hourly = _init_today_hourly(current_ts)
+
+    # Precompute DST-exact local day & hour boundaries once -> O(log D) integer bisect per step
+    cal_keys = list(calendar_stats.keys())
+    cal_starts: list[float] = []
+    cal_buckets: list[Dict[str, Any]] = []
+    for d_str in cal_keys:
+        y, m, d = int(d_str[0:4]), int(d_str[5:7]), int(d_str[8:10])
+        cal_starts.append(datetime(y, m, d, 0, 0, 0).timestamp())
+        cal_buckets.append(calendar_stats[d_str])
+    cal_end_ts = datetime(
+        (today_date_obj + timedelta(days=1)).year,
+        (today_date_obj + timedelta(days=1)).month,
+        (today_date_obj + timedelta(days=1)).day,
+        0, 0, 0,
+    ).timestamp()
+    today_start_ts = datetime(today_date_obj.year, today_date_obj.month, today_date_obj.day, 0, 0, 0).timestamp()
+    hour_starts = [
+        datetime(today_date_obj.year, today_date_obj.month, today_date_obj.day, h, 0, 0).timestamp()
+        for h in range(24)
+    ]
+    hour_buckets = [today_hourly[f"{h:02d}:00"] for h in range(24)]
+    daily_buckets_by_idx = [daily_stats.get(k) for k in cal_keys]
+    cal_first_ts = cal_starts[0] if cal_starts else cal_end_ts
+    _bisect_right = bisect.bisect_right
+
     conversations_list = []
     conversation_count = 0
+
+    def _bump(bucket: Dict[str, Any], p_t: int, c_t: int, ca_t: int, th_t: int, o_t: int, tot_t: int, mf: str) -> None:
+        bucket["requests"] += 1
+        bucket["prompt_tokens"] += p_t
+        bucket["candidate_tokens"] += c_t
+        bucket["cached_tokens"] += ca_t
+        bucket["thinking_tokens"] += th_t
+        bucket["output_tokens"] += o_t
+        bucket["total_tokens"] += tot_t
+        models = bucket["models"]
+        models[mf] = models.get(mf, 0) + tot_t
 
     if convos_dir.is_dir():
         for db_path in convos_dir.glob("*.db"):
@@ -487,7 +600,6 @@ def scan_conversations_dir(
             convo_thinking = 0
             convo_output = 0
             convo_models: Dict[str, int] = {}
-            convo_steps = []
 
             for idx, ts, p_tok, c_tok, cached_tok, th_tok, out_tok, tot_tok, m_family in steps:
                 convo_reqs += 1
@@ -498,14 +610,39 @@ def scan_conversations_dir(
                 convo_output += out_tok
                 convo_models[m_family] = convo_models.get(m_family, 0) + tot_tok
 
-                dt = datetime.fromtimestamp(ts) if ts else None
-                d_key = dt.strftime("%Y-%m-%d") if dt else ""
-                if include_conversations:
-                    dt_str = dt.strftime("%Y-%m-%d %H:%M:%S") if dt else "-"
-                    convo_steps.append({
+                _bump(stats_all, p_tok, c_tok, cached_tok, th_tok, out_tok, tot_tok, m_family)
+
+                cal_idx = -1
+                if cal_first_ts <= ts < cal_end_ts:
+                    cal_idx = _bisect_right(cal_starts, ts) - 1
+                    if cal_idx >= 0:
+                        _bump(cal_buckets[cal_idx], p_tok, c_tok, cached_tok, th_tok, out_tok, tot_tok, m_family)
+
+                if today_start_ts <= ts < cal_end_ts:
+                    h_idx = _bisect_right(hour_starts, ts) - 1
+                    if 0 <= h_idx < 24:
+                        _bump(hour_buckets[h_idx], p_tok, c_tok, cached_tok, th_tok, out_tok, tot_tok, m_family)
+
+                if ts >= window_7d_threshold:
+                    _bump(stats_7d, p_tok, c_tok, cached_tok, th_tok, out_tok, tot_tok, m_family)
+                    timestamps_7d.append(ts)
+                    if cal_idx >= 0:
+                        d_day = daily_buckets_by_idx[cal_idx]
+                        if d_day is not None:
+                            _bump(d_day, p_tok, c_tok, cached_tok, th_tok, out_tok, tot_tok, m_family)
+
+                if ts >= window_5h_threshold:
+                    _bump(stats_5h, p_tok, c_tok, cached_tok, th_tok, out_tok, tot_tok, m_family)
+                    timestamps_5h.append(ts)
+
+            if include_conversations and convo_reqs > 0:
+                meta_info = convo_titles.get(cid, {"title": f"Conversation {cid[:8]}", "last_modified": ""})
+                # Format time_str ONLY for the last 20 steps shown in UI (not all steps!)
+                tail_steps = [
+                    {
                         "step_idx": idx,
                         "timestamp": ts,
-                        "time_str": dt_str,
+                        "time_str": datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S") if ts else "-",
                         "prompt_tokens": p_tok,
                         "candidate_tokens": c_tok,
                         "cached_tokens": cached_tok,
@@ -513,73 +650,9 @@ def scan_conversations_dir(
                         "output_tokens": out_tok,
                         "total_tokens": tot_tok,
                         "model": m_family,
-                    })
-
-                stats_all["requests"] += 1
-                stats_all["prompt_tokens"] += p_tok
-                stats_all["candidate_tokens"] += c_tok
-                stats_all["cached_tokens"] += cached_tok
-                stats_all["thinking_tokens"] += th_tok
-                stats_all["output_tokens"] += out_tok
-                stats_all["total_tokens"] += tot_tok
-                stats_all["models"][m_family] = stats_all["models"].get(m_family, 0) + tot_tok
-
-                if d_key in calendar_stats:
-                    cal_day = calendar_stats[d_key]
-                    cal_day["requests"] += 1
-                    cal_day["prompt_tokens"] += p_tok
-                    cal_day["candidate_tokens"] += c_tok
-                    cal_day["cached_tokens"] += cached_tok
-                    cal_day["thinking_tokens"] += th_tok
-                    cal_day["output_tokens"] += out_tok
-                    cal_day["total_tokens"] += tot_tok
-                    cal_day["models"][m_family] = cal_day["models"].get(m_family, 0) + tot_tok
-
-                if dt is not None and d_key == today_str:
-                    h_bucket = today_hourly[f"{dt.hour:02d}:00"]
-                    h_bucket["requests"] += 1
-                    h_bucket["prompt_tokens"] += p_tok
-                    h_bucket["candidate_tokens"] += c_tok
-                    h_bucket["cached_tokens"] += cached_tok
-                    h_bucket["thinking_tokens"] += th_tok
-                    h_bucket["output_tokens"] += out_tok
-                    h_bucket["total_tokens"] += tot_tok
-                    h_bucket["models"][m_family] = h_bucket["models"].get(m_family, 0) + tot_tok
-
-                if ts >= window_7d_threshold:
-                    stats_7d["requests"] += 1
-                    stats_7d["prompt_tokens"] += p_tok
-                    stats_7d["candidate_tokens"] += c_tok
-                    stats_7d["cached_tokens"] += cached_tok
-                    stats_7d["thinking_tokens"] += th_tok
-                    stats_7d["output_tokens"] += out_tok
-                    stats_7d["total_tokens"] += tot_tok
-                    stats_7d["models"][m_family] = stats_7d["models"].get(m_family, 0) + tot_tok
-                    timestamps_7d.append(ts)
-                    if d_key in daily_stats:
-                        d_day = daily_stats[d_key]
-                        d_day["requests"] += 1
-                        d_day["prompt_tokens"] += p_tok
-                        d_day["candidate_tokens"] += c_tok
-                        d_day["cached_tokens"] += cached_tok
-                        d_day["thinking_tokens"] += th_tok
-                        d_day["output_tokens"] += out_tok
-                        d_day["total_tokens"] += tot_tok
-                        d_day["models"][m_family] = d_day["models"].get(m_family, 0) + tot_tok
-
-                if ts >= window_5h_threshold:
-                    stats_5h["requests"] += 1
-                    stats_5h["prompt_tokens"] += p_tok
-                    stats_5h["candidate_tokens"] += c_tok
-                    stats_5h["cached_tokens"] += cached_tok
-                    stats_5h["thinking_tokens"] += th_tok
-                    stats_5h["output_tokens"] += out_tok
-                    stats_5h["total_tokens"] += tot_tok
-                    stats_5h["models"][m_family] = stats_5h["models"].get(m_family, 0) + tot_tok
-                    timestamps_5h.append(ts)
-
-            if include_conversations and convo_reqs > 0:
-                meta_info = convo_titles.get(cid, {"title": f"Conversation {cid[:8]}", "last_modified": ""})
+                    }
+                    for idx, ts, p_tok, c_tok, cached_tok, th_tok, out_tok, tot_tok, m_family in steps[-20:]
+                ]
                 conversations_list.append({
                     "id": cid,
                     "title": meta_info["title"],
@@ -592,7 +665,7 @@ def scan_conversations_dir(
                     "output_tokens": convo_output,
                     "total_tokens": convo_prompt + convo_candidate + convo_cached,
                     "models": convo_models,
-                    "steps": convo_steps[-20:],
+                    "steps": tail_steps,
                 })
 
     conversations_list.sort(key=lambda c: c["last_modified"], reverse=True)
@@ -697,10 +770,13 @@ def fetch_official_quota(profile_dir: Path, use_cache: bool = True) -> Dict[str,
     cache_key = str(profile_dir.resolve())
     token_mtime = token_file.stat().st_mtime if token_file.is_file() else 0.0
     now = time.time()
-    if use_cache and cache_key in _QUOTA_CACHE:
-        cached_ts, cached_mtime, cached_val = _QUOTA_CACHE[cache_key]
-        if (now - cached_ts < _QUOTA_CACHE_TTL) and (token_mtime == cached_mtime):
-            return cached_val
+    if use_cache:
+        with _QUOTA_CACHE_LOCK:
+            cached = _QUOTA_CACHE.get(cache_key)
+            if cached is not None:
+                cached_ts, cached_mtime, cached_val = cached
+                if (now - cached_ts < _QUOTA_CACHE_TTL) and (token_mtime == cached_mtime):
+                    return cached_val
 
     try:
         with open(token_file, "r", encoding="utf-8") as f:
@@ -730,9 +806,12 @@ def fetch_official_quota(profile_dir: Path, use_cache: bool = True) -> Dict[str,
                     return json.loads(resp.read().decode("utf-8"))
             except urllib.error.HTTPError as e:
                 if e.code == 401:
+                    logger.debug("Quota API %s/%s returned 401 for %s", host, endpoint, profile_dir.name)
                     return None
+                logger.warning("Quota API %s/%s failed with HTTP %s for %s", host, endpoint, e.code, profile_dir.name)
                 continue
-            except Exception:
+            except Exception as exc:
+                logger.warning("Quota API %s/%s error for %s: %s", host, endpoint, profile_dir.name, exc)
                 continue
         return None
 
@@ -1330,7 +1409,8 @@ def fetch_official_quota(profile_dir: Path, use_cache: bool = True) -> Dict[str,
     res["subscription"] = subscription
 
     if res.get("available") and use_cache:
-        _QUOTA_CACHE[cache_key] = (now, token_mtime, res)
+        with _QUOTA_CACHE_LOCK:
+            _QUOTA_CACHE[cache_key] = (now, token_mtime, res)
 
     return res
 
@@ -1443,22 +1523,34 @@ def fetch_subscription(access_token: str) -> Dict[str, Any]:
     return subscription_from_load_code_assist(None)
 
 
+def _safe_num(d: Optional[Dict[str, Any]], key: str, default: float) -> float:
+    raw = d.get(key) if isinstance(d, dict) else None
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        val = float(raw)
+        if not math.isnan(val):
+            return val
+    return default
+
+
 def bucket_is_depleted(bucket: Optional[Dict[str, Any]], threshold_pct: float = 1.0) -> bool:
     """True when a bucket is disabled or its remaining percent is below threshold_pct.
 
     The quota API often leaves a hair above zero (0.37%) after the weekly limit
     is effectively gone. The dashboard already treats < 1% as exhausted.
     """
-    if not bucket:
+    if not isinstance(bucket, dict):
         return False
     if bucket.get("disabled"):
         return True
     pct = bucket.get("remainingPct")
     if pct is None:
         frac = bucket.get("remainingFraction")
-        if isinstance(frac, (int, float)):
+        if isinstance(frac, (int, float)) and not isinstance(frac, bool):
             pct = float(frac) * 100
-    return isinstance(pct, (int, float)) and float(pct) < threshold_pct
+    if not isinstance(pct, (int, float)) or isinstance(pct, bool):
+        return False
+    val = float(pct)
+    return (not math.isnan(val)) and val < threshold_pct
 
 
 def get_profile_usage(profile: Dict[str, Any], current_ts: Optional[float] = None, min_buffer_pct: float = 0.0) -> Dict[str, Any]:
@@ -1496,7 +1588,9 @@ def get_profile_usage(profile: Dict[str, Any], current_ts: Optional[float] = Non
         weekly_exhausted = bool(profile.get("weekly_quota_exhausted", False))
 
     g_5h_disabled = bool(g_5h and g_5h.get("disabled", False))
-    g_5h_rem = g_5h.get("remainingPct", 100) if g_5h else 100.0
+    g_5h_rem = _safe_num(g_5h, "remainingPct", 100.0)
+    g_5h_frac = _safe_num(g_5h, "remainingFraction", 1.0)
+    g_wk_frac = _safe_num(g_wk, "remainingFraction", 1.0)
 
     auth_valid = bool(profile.get("auth", {}).get("is_valid", False))
 
@@ -1578,7 +1672,7 @@ def get_profile_usage(profile: Dict[str, Any], current_ts: Optional[float] = Non
         }
         is_target_eligible = False
         target_ineligible_reason = "5小时配额已停用"
-    elif g_5h and g_5h.get("remainingFraction", 1.0) == 0:
+    elif g_5h and g_5h_frac == 0:
         usability = {
             "code": "COOLDOWN_5H",
             "label": "⏳ 5H已耗尽 (0%)",
@@ -1608,7 +1702,7 @@ def get_profile_usage(profile: Dict[str, Any], current_ts: Optional[float] = Non
         }
         is_target_eligible = True
         target_ineligible_reason = ""
-    elif g_5h and g_5h.get("remainingFraction", 1.0) < 0.1:
+    elif g_5h and g_5h_frac < 0.1:
         usability = {
             "code": "COOLDOWN_5H",
             "label": f"⏳ 5H余量低 ({round(g_5h_rem)}%)",
@@ -1618,8 +1712,8 @@ def get_profile_usage(profile: Dict[str, Any], current_ts: Optional[float] = Non
         }
         is_target_eligible = False
         target_ineligible_reason = f"5小时配额不足 10% ({round(g_5h_rem)}%)"
-    elif (g_wk and g_wk.get("remainingFraction", 1.0) < 1.0) or (g_5h and g_5h.get("remainingFraction", 1.0) < 1.0):
-        g_rem_wk = g_wk.get("remainingPct", 100) if g_wk else 100.0
+    elif (g_wk and g_wk_frac < 1.0) or (g_5h and g_5h_frac < 1.0):
+        g_rem_wk = _safe_num(g_wk, "remainingPct", 100.0)
         is_low_weekly = bool(g_wk and g_rem_wk <= 25.0)
         is_low_5h = bool(g_5h and g_5h_rem <= 25.0)
         is_warning = is_low_weekly or is_low_5h
@@ -2153,9 +2247,6 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Antigravity Multi-Account Usage Dashboard</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
   <style>
     :root {{
       --bg: #090d16;

@@ -5,12 +5,43 @@ Lightweight HTTP server for real-time usage dashboard and JSON API.
 
 import os
 import json
+import logging
 import secrets
 import urllib.parse
 import ipaddress
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
-from typing import Optional, List
+from typing import Any, Dict, List, Optional, Tuple
+
+logger = logging.getLogger("agy_multi.server")
+
+_API_ENDPOINTS_HINT = [
+    "GET /api/usage",
+    "GET /api/usage/export",
+    "GET /api/peers",
+    "GET /api/relay/candidates",
+    "GET /api/config",
+    "POST /api/relay",
+    "POST /api/account-visibility",
+    "POST /api/peers/sync",
+    "POST /api/config",
+]
+
+
+def _sanitize_path_for_log(path: str) -> str:
+    """Redact token query parameter before writing any request path to logs."""
+    if "token=" not in path:
+        return path
+    try:
+        parsed = urllib.parse.urlsplit(path)
+        params = [
+            (k, "[REDACTED]" if k.lower() == "token" else v)
+            for k, v in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+        ]
+        q = urllib.parse.urlencode(params)
+        return f"{parsed.path}?{q}" if q else parsed.path
+    except Exception:
+        return path.split("?", 1)[0] + "?[REDACTED]"
 
 try:
     from .manager import ProfileManager
@@ -154,7 +185,7 @@ class UsageDashboardHandler(BaseHTTPRequestHandler):
             o = urllib.parse.urlsplit(origin)
         except ValueError:
             return False
-        if o.netloc and o.netloc == self.headers.get("Host", ""):
+        if o.netloc and o.netloc.lower() == self.headers.get("Host", "").strip().lower():
             return True
         return self._is_trusted_hostname(o.hostname)
 
@@ -166,6 +197,7 @@ class UsageDashboardHandler(BaseHTTPRequestHandler):
         if n < 0 or n > self.MAX_BODY_BYTES:
             raise ValueError("Request body too large")
         body = self.rfile.read(n) if n > 0 else b"{}"
+        self._body_consumed = True
         try:
             payload = json.loads(body.decode("utf-8"))
         except Exception:
@@ -174,17 +206,77 @@ class UsageDashboardHandler(BaseHTTPRequestHandler):
             raise ValueError("JSON body must be an object")
         return payload
 
-    def _send_forbidden(self, reason: str):
-        encoded = json.dumps({"success": False, "error": f"Forbidden: {reason}"}).encode("utf-8")
-        self.send_response(403)
+    def _send_json(
+        self,
+        status: int,
+        payload: Dict[str, Any],
+        *,
+        cors: bool = True,
+        no_cache: bool = False,
+        extra_headers: Optional[List[Tuple[str, str]]] = None,
+    ) -> None:
+        encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        if no_cache:
+            self.send_header("Cache-Control", "no-cache, no-store, must-revalidate, max-age=0")
+            self.send_header("Pragma", "no-cache")
+            self.send_header("Expires", "0")
+        if extra_headers:
+            for k, v in extra_headers:
+                self.send_header(k, v)
+        if cors:
+            self._send_cors_headers()
         self.send_header("Content-Length", str(len(encoded)))
         self.end_headers()
-        self.wfile.write(encoded)
+        try:
+            self.wfile.write(encoded)
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _send_html(
+        self,
+        status: int,
+        html: str,
+        *,
+        extra_headers: Optional[List[Tuple[str, str]]] = None,
+    ) -> None:
+        encoded = html.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache, no-store, must-revalidate, max-age=0")
+        self.send_header("Pragma", "no-cache")
+        self.send_header("Expires", "0")
+        if extra_headers:
+            for k, v in extra_headers:
+                self.send_header(k, v)
+        self.send_header("Content-Length", str(len(encoded)))
+        self.end_headers()
+        try:
+            self.wfile.write(encoded)
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _send_forbidden(self, reason: str):
+        peer = self.client_address[0] if getattr(self, "client_address", None) else "unknown"
+        logger.warning(
+            "403 Forbidden ip=%s method=%s path=%s reason=%s",
+            peer,
+            getattr(self, "command", "?"),
+            _sanitize_path_for_log(getattr(self, "path", "")),
+            reason,
+        )
+        self._send_json(403, {"success": False, "error": f"Forbidden: {reason}"}, cors=False)
 
     def log_message(self, format, *args):
-        # Suppress noisy standard request logs
-        pass
+        try:
+            msg = format % args if args else str(format)
+            peer = self.client_address[0] if getattr(self, "client_address", None) else "unknown"
+            logger.debug("http ip=%s %s", peer, _sanitize_path_for_log(msg))
+        except Exception:
+            pass
 
     def _get_allowed_origin(self) -> Optional[str]:
         origin = self.headers.get("Origin")
@@ -259,27 +351,23 @@ class UsageDashboardHandler(BaseHTTPRequestHandler):
 
     def _send_unauthorized(self):
         # Drain any unread request body so the socket closes cleanly without TCP RST on Windows (WinError 10053)
-        try:
-            content_length = int(self.headers.get("Content-Length", 0))
-            if content_length > 0:
-                self.rfile.read(content_length)
-        except Exception:
-            pass
-
-        err_bytes = json.dumps(
-            {"success": False, "error": "Unauthorized: Valid API token required"},
-            ensure_ascii=False,
-        ).encode("utf-8")
-        self.send_response(401)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self._send_cors_headers()
-        self.send_header("Content-Length", str(len(err_bytes)))
-        self.end_headers()
-        self.wfile.write(err_bytes)
-        try:
-            self.wfile.flush()
-        except Exception:
-            pass
+        if not getattr(self, "_body_consumed", False):
+            self._body_consumed = True
+            try:
+                content_length = int(self.headers.get("Content-Length", 0))
+                if content_length > 0:
+                    self.rfile.read(min(content_length, self.MAX_BODY_BYTES))
+            except Exception:
+                pass
+        self._send_json(
+            401,
+            {
+                "success": False,
+                "error": "Unauthorized: Valid API token required",
+                "hint": "Pass 'Authorization: Bearer <token>' or 'X-API-Token: <token>' header.",
+            },
+            no_cache=True,
+        )
 
     def do_HEAD(self):
         self.do_GET()
@@ -331,45 +419,18 @@ class UsageDashboardHandler(BaseHTTPRequestHandler):
             try:
                 data = get_all_usage(self.manager)
                 html = render_html_dashboard(data)
-                encoded = html.encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Cache-Control", "no-cache, no-store, must-revalidate, max-age=0")
-                self.send_header("Pragma", "no-cache")
-                self.send_header("Expires", "0")
-                if set_cookie_header:
-                    self.send_header("Set-Cookie", set_cookie_header)
-                self.send_header("Content-Length", str(len(encoded)))
-                self.end_headers()
-                self.wfile.write(encoded)
-            except (BrokenPipeError, ConnectionResetError):
-                pass
-            except Exception:
-                try:
-                    self.send_error(500, "Error generating dashboard")
-                except (BrokenPipeError, ConnectionResetError):
-                    pass
+                extra = [("Set-Cookie", set_cookie_header)] if set_cookie_header else None
+                self._send_html(200, html, extra_headers=extra)
+            except Exception as exc:
+                logger.exception("500 GET %s failed: %s", clean_path, exc)
+                self._send_json(500, {"success": False, "error": f"Error generating dashboard: {exc}"}, no_cache=True)
 
         elif clean_path == "/api/usage/export":
             try:
-                data = collect_host_usage_export(self.manager)
-                encoded = json.dumps(data, ensure_ascii=False).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Cache-Control", "no-cache, no-store, must-revalidate, max-age=0")
-                self.send_header("Pragma", "no-cache")
-                self.send_header("Expires", "0")
-                self._send_cors_headers()
-                self.send_header("Content-Length", str(len(encoded)))
-                self.end_headers()
-                self.wfile.write(encoded)
-            except (BrokenPipeError, ConnectionResetError):
-                pass
-            except Exception:
-                try:
-                    self.send_error(500, "Error exporting local usage data")
-                except (BrokenPipeError, ConnectionResetError):
-                    pass
+                self._send_json(200, collect_host_usage_export(self.manager), no_cache=True)
+            except Exception as exc:
+                logger.exception("500 GET /api/usage/export failed: %s", exc)
+                self._send_json(500, {"success": False, "error": f"Error exporting local usage data: {exc}"}, no_cache=True)
 
         elif clean_path == "/api/usage":
             try:
@@ -382,38 +443,31 @@ class UsageDashboardHandler(BaseHTTPRequestHandler):
                     include_remote=not local_only,
                     force_remote_sync=force_sync,
                 )
-                encoded = json.dumps(data, ensure_ascii=False).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Cache-Control", "no-cache, no-store, must-revalidate, max-age=0")
-                self.send_header("Pragma", "no-cache")
-                self.send_header("Expires", "0")
-                self._send_cors_headers()
-                self.send_header("Content-Length", str(len(encoded)))
-                self.end_headers()
-                self.wfile.write(encoded)
-            except (BrokenPipeError, ConnectionResetError):
-                pass
-            except Exception:
-                try:
-                    self.send_error(500, "Error fetching usage data")
-                except (BrokenPipeError, ConnectionResetError):
-                    pass
+                self._send_json(200, data, no_cache=True)
+            except Exception as exc:
+                logger.exception("500 GET /api/usage failed: %s", exc)
+                self._send_json(500, {"success": False, "error": f"Error fetching usage data: {exc}"}, no_cache=True)
 
         elif clean_path == "/api/peers":
             try:
                 peers = self.manager.list_remote_peers(include_tokens=False)
-                encoded = json.dumps({"success": True, "peers": peers}, ensure_ascii=False).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self._send_cors_headers()
-                self.send_header("Content-Length", str(len(encoded)))
-                self.end_headers()
-                self.wfile.write(encoded)
-            except Exception:
-                self.send_error(500, "Error getting remote peers")
+                self._send_json(200, {"success": True, "peers": peers}, no_cache=True)
+            except Exception as exc:
+                logger.exception("500 GET /api/peers failed: %s", exc)
+                self._send_json(500, {"success": False, "error": f"Error getting remote peers: {exc}"}, no_cache=True)
 
-        elif self.path.startswith("/api/relay/candidates"):
+        elif clean_path == "/api/peers/sync":
+            self._send_json(
+                405,
+                {
+                    "success": False,
+                    "error": "Method Not Allowed: use POST /api/peers/sync with Content-Type: application/json.",
+                },
+                no_cache=True,
+                extra_headers=[("Allow", "POST")],
+            )
+
+        elif clean_path == "/api/relay/candidates":
             try:
                 parsed = urllib.parse.urlparse(self.path)
                 params = urllib.parse.parse_qs(parsed.query)
@@ -438,61 +492,36 @@ class UsageDashboardHandler(BaseHTTPRequestHandler):
                         "active_pids": p.get("active_pids", []),
                     })
                 best = self.manager.find_best_relay_candidate(from_id, require_visible_on_dashboard=True)
-                res = {
-                    "candidates": candidates,
-                    "recommended": best["name"] if best else None,
-                    "recommended_id": best["id"] if best else None
-                }
-                encoded = json.dumps(res, ensure_ascii=False).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self._send_cors_headers()
-                self.send_header("Content-Length", str(len(encoded)))
-                self.end_headers()
-                self.wfile.write(encoded)
-            except Exception:
-                self.send_error(500, "Error getting relay candidates")
-
-        elif self.path == "/api/peers/sync":
-            try:
-                self._read_json_body()
-                data = get_all_usage(self.manager, include_remote=True, force_remote_sync=True)
-                encoded = json.dumps(
+                self._send_json(
+                    200,
                     {
-                        "success": True,
-                        "remote_peers": data.get("remote_peers", []),
-                        "data": data,
+                        "candidates": candidates,
+                        "recommended": best["name"] if best else None,
+                        "recommended_id": best["id"] if best else None,
                     },
-                    ensure_ascii=False,
-                ).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self._send_cors_headers()
-                self.send_header("Content-Length", str(len(encoded)))
-                self.end_headers()
-                self.wfile.write(encoded)
-            except Exception as e:
-                err_msg = str(e) if isinstance(e, ValueError) else "Failed to sync remote peers"
-                err_bytes = json.dumps({"success": False, "error": err_msg}, ensure_ascii=False).encode("utf-8")
-                self.send_response(400)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self._send_cors_headers()
-                self.send_header("Content-Length", str(len(err_bytes)))
-                self.end_headers()
-                self.wfile.write(err_bytes)
+                    no_cache=True,
+                )
+            except Exception as exc:
+                logger.exception("500 GET /api/relay/candidates failed: %s", exc)
+                self._send_json(500, {"success": False, "error": f"Error getting relay candidates: {exc}"}, no_cache=True)
 
-        elif self.path == "/api/config":
+        elif clean_path == "/api/config":
             try:
                 cfg = self.manager.get_config()
-                encoded = json.dumps({"success": True, "config": cfg}, ensure_ascii=False).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self._send_cors_headers()
-                self.send_header("Content-Length", str(len(encoded)))
-                self.end_headers()
-                self.wfile.write(encoded)
-            except Exception:
-                self.send_error(500, "Error getting config")
+                self._send_json(200, {"success": True, "config": cfg}, no_cache=True)
+            except Exception as exc:
+                logger.exception("500 GET /api/config failed: %s", exc)
+                self._send_json(500, {"success": False, "error": f"Error getting config: {exc}"}, no_cache=True)
+        elif clean_path.startswith("/api/"):
+            self._send_json(
+                404,
+                {
+                    "success": False,
+                    "error": f"Unknown API endpoint: GET {clean_path}",
+                    "available_endpoints": _API_ENDPOINTS_HINT,
+                },
+                no_cache=True,
+            )
         else:
             self.send_error(404, "Not Found")
 
@@ -507,11 +536,14 @@ class UsageDashboardHandler(BaseHTTPRequestHandler):
             self._send_unauthorized()
             return
 
-        if self.path == "/api/relay":
+        clean_path = self.path.split("?", 1)[0]
+
+        if clean_path == "/api/relay":
             try:
                 payload = self._read_json_body()
-
                 from_id = payload.get("from")
+                if not from_id:
+                    raise ValueError("Missing required field 'from' (source profile name or ID).")
                 to_id = payload.get("to")
                 cid = payload.get("conversation_id")
                 sync_brain = payload.get("sync_brain", True)
@@ -529,7 +561,6 @@ class UsageDashboardHandler(BaseHTTPRequestHandler):
                     sync_brain=sync_brain
                 )
 
-                # Check if there is an active SessionRunner supervisor running this session or profile
                 relayed_cid = result.get("conversation_id")
                 target_p_name = result.get("to_profile")
                 auto_switched = False
@@ -549,7 +580,6 @@ class UsageDashboardHandler(BaseHTTPRequestHandler):
                         auto_switched = True
                         supervisor_info = active_sup
 
-                # Tier 2 Fallback: Multiplexer Terminal Injection
                 if not auto_switched:
                     mux_res = self.manager.dispatch_relay_to_multiplexer(
                         from_identifier=from_id,
@@ -566,104 +596,87 @@ class UsageDashboardHandler(BaseHTTPRequestHandler):
                             "title": mux_res.get("title"),
                         }
 
-                res_payload = {
-                    "success": True,
-                    "result": result,
-                    "auto_switched": auto_switched,
-                    "supervisor": supervisor_info
-                }
-                encoded = json.dumps(res_payload, ensure_ascii=False).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self._send_cors_headers()
-                self.send_header("Content-Length", str(len(encoded)))
-                self.end_headers()
-                self.wfile.write(encoded)
+                self._send_json(
+                    200,
+                    {
+                        "success": True,
+                        "result": result,
+                        "auto_switched": auto_switched,
+                        "supervisor": supervisor_info,
+                    },
+                    no_cache=True,
+                )
             except Exception as e:
-                err_msg = str(e) if isinstance(e, ValueError) else "Invalid relay request"
-                err_bytes = json.dumps({"success": False, "error": err_msg}, ensure_ascii=False).encode("utf-8")
-                self.send_response(400)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self._send_cors_headers()
-                self.send_header("Content-Length", str(len(err_bytes)))
-                self.end_headers()
-                self.wfile.write(err_bytes)
+                if not isinstance(e, ValueError):
+                    logger.exception("POST /api/relay failed: %s", e)
+                self._send_json(
+                    400,
+                    {"success": False, "error": str(e) if isinstance(e, ValueError) else "Invalid relay request"},
+                    no_cache=True,
+                )
 
-        elif self.path == "/api/account-visibility":
+        elif clean_path == "/api/account-visibility":
             try:
                 payload = self._read_json_body()
                 identifier = payload.get("name") or payload.get("id")
                 if identifier is None or "show_on_dashboard" not in payload:
-                    raise ValueError("name and show_on_dashboard are required")
+                    raise ValueError("Required JSON fields: 'name' (or 'id') and boolean 'show_on_dashboard'.")
                 updated = self.manager.set_show_on_dashboard(identifier, bool(payload.get("show_on_dashboard")))
-                encoded = json.dumps(
+                self._send_json(
+                    200,
                     {"success": True, "name": updated.get("name"), "show_on_dashboard": bool(updated.get("show_on_dashboard"))},
-                    ensure_ascii=False,
-                ).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self._send_cors_headers()
-                self.send_header("Content-Length", str(len(encoded)))
-                self.end_headers()
-                self.wfile.write(encoded)
+                    no_cache=True,
+                )
             except Exception as e:
-                err_msg = str(e) if isinstance(e, ValueError) else "Invalid visibility request"
-                err_bytes = json.dumps({"success": False, "error": err_msg}, ensure_ascii=False).encode("utf-8")
-                self.send_response(400)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self._send_cors_headers()
-                self.send_header("Content-Length", str(len(err_bytes)))
-                self.end_headers()
-                self.wfile.write(err_bytes)
+                if not isinstance(e, ValueError):
+                    logger.exception("POST /api/account-visibility failed: %s", e)
+                self._send_json(
+                    400,
+                    {"success": False, "error": str(e) if isinstance(e, ValueError) else "Invalid visibility request"},
+                    no_cache=True,
+                )
 
-        elif self.path == "/api/peers/sync":
+        elif clean_path == "/api/peers/sync":
             try:
                 self._read_json_body()
                 data = get_all_usage(self.manager, include_remote=True, force_remote_sync=True)
-                encoded = json.dumps(
-                    {
-                        "success": True,
-                        "remote_peers": data.get("remote_peers", []),
-                        "data": data,
-                    },
-                    ensure_ascii=False,
-                ).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self._send_cors_headers()
-                self.send_header("Content-Length", str(len(encoded)))
-                self.end_headers()
-                self.wfile.write(encoded)
+                self._send_json(
+                    200,
+                    {"success": True, "remote_peers": data.get("remote_peers", []), "data": data},
+                    no_cache=True,
+                )
             except Exception as e:
-                err_msg = str(e) if isinstance(e, ValueError) else "Failed to sync remote peers"
-                err_bytes = json.dumps({"success": False, "error": err_msg}, ensure_ascii=False).encode("utf-8")
-                self.send_response(400)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self._send_cors_headers()
-                self.send_header("Content-Length", str(len(err_bytes)))
-                self.end_headers()
-                self.wfile.write(err_bytes)
+                if not isinstance(e, ValueError):
+                    logger.exception("POST /api/peers/sync failed: %s", e)
+                self._send_json(
+                    400,
+                    {"success": False, "error": str(e) if isinstance(e, ValueError) else "Failed to sync remote peers"},
+                    no_cache=True,
+                )
 
-        elif self.path == "/api/config":
+        elif clean_path == "/api/config":
             try:
                 payload = self._read_json_body()
                 new_cfg = self.manager.update_config(**payload)
-                encoded = json.dumps({"success": True, "config": new_cfg}, ensure_ascii=False).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self._send_cors_headers()
-                self.send_header("Content-Length", str(len(encoded)))
-                self.end_headers()
-                self.wfile.write(encoded)
+                self._send_json(200, {"success": True, "config": new_cfg}, no_cache=True)
             except Exception as e:
-                err_msg = str(e) if isinstance(e, ValueError) else "Invalid config request"
-                err_bytes = json.dumps({"success": False, "error": err_msg}, ensure_ascii=False).encode("utf-8")
-                self.send_response(400)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self._send_cors_headers()
-                self.send_header("Content-Length", str(len(err_bytes)))
-                self.end_headers()
-                self.wfile.write(err_bytes)
+                if not isinstance(e, ValueError):
+                    logger.exception("POST /api/config failed: %s", e)
+                self._send_json(
+                    400,
+                    {"success": False, "error": str(e) if isinstance(e, ValueError) else "Invalid config request"},
+                    no_cache=True,
+                )
+        elif clean_path.startswith("/api/"):
+            self._send_json(
+                404,
+                {
+                    "success": False,
+                    "error": f"Unknown API endpoint: POST {clean_path}",
+                    "available_endpoints": _API_ENDPOINTS_HINT,
+                },
+                no_cache=True,
+            )
         else:
             self.send_error(404, "Not Found")
 
@@ -673,6 +686,12 @@ def start_server(
     port: Optional[int] = None,
     token: Optional[str] = None
 ):
+    if not logging.getLogger().handlers:
+        log_level = os.environ.get("AGY_MULTI_LOG_LEVEL", "INFO").upper()
+        logging.basicConfig(
+            level=getattr(logging, log_level, logging.INFO),
+            format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+        )
     load_env_config()
     mgr = ProfileManager()
     UsageDashboardHandler.manager = mgr

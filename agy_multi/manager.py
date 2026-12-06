@@ -6,6 +6,7 @@ ProfileManager handles lifecycle, authentication status, and execution of isolat
 import re
 import os
 import sys
+import math
 import json
 import time
 import signal
@@ -13,7 +14,9 @@ import shutil
 import sqlite3
 import subprocess
 import logging
+import threading
 import urllib.parse
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Any, Optional, List
@@ -40,6 +43,19 @@ from .utils import (
 )
 
 logger = logging.getLogger("agy_multi.manager")
+
+_REGISTRY_LOCKS_GUARD = threading.Lock()
+_REGISTRY_THREAD_LOCKS: Dict[str, threading.Lock] = {}
+
+
+def _get_registry_thread_lock(registry_path: Path) -> threading.Lock:
+    key = str(registry_path.resolve())
+    with _REGISTRY_LOCKS_GUARD:
+        lock = _REGISTRY_THREAD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _REGISTRY_THREAD_LOCKS[key] = lock
+        return lock
 
 
 class ProfileManager:
@@ -74,11 +90,30 @@ class ProfileManager:
         if not self.registry_file.exists():
             self._save_registry({"profiles": []})
 
-    def _load_registry(self) -> Dict[str, Any]:
+    @contextmanager
+    def _registry_lock(self):
+        """Serialize registry read-modify-write across both threads and OS processes."""
+        tlock = _get_registry_thread_lock(self.registry_file)
+        lock_file = self.base_dir / "accounts.lock"
+        with tlock:
+            with file_lock(lock_file, timeout=10.0):
+                yield
+
+    def _load_registry(self, strict: bool = False) -> Dict[str, Any]:
+        if not self.registry_file.exists():
+            return {"profiles": []}
         try:
             with open(self.registry_file, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                raise ValueError(f"Expected JSON object in {self.registry_file}, got {type(data).__name__}")
+            return data
+        except Exception as exc:
+            logger.error("Failed to load profile registry %s: %s", self.registry_file, exc)
+            if strict:
+                raise RuntimeError(
+                    f"Refusing to overwrite unreadable registry {self.registry_file}: {exc}"
+                ) from exc
             return {"profiles": []}
 
     def _save_registry(self, data: Dict[str, Any]) -> None:
@@ -96,32 +131,54 @@ class ProfileManager:
         return defaults
 
     def update_config(self, **kwargs) -> Dict[str, Any]:
-        registry = self._load_registry()
-        cfg = registry.get("config", {})
+        schema_hint = (
+            "Allowed keys: min_buffer_pct (number 0..100), "
+            "on_no_target ('pause' | 'burn_buffer'), auto_relay (bool)."
+        )
+        if not kwargs:
+            raise ValueError(f"At least one configuration key is required. {schema_hint}")
+
+        validated: Dict[str, Any] = {}
         for k, v in kwargs.items():
             if k not in self.ALLOWED_CONFIG_KEYS:
-                raise ValueError(f"Unknown or unauthorized configuration key: '{k}'")
-            if v is not None:
-                expected_types = self.ALLOWED_CONFIG_KEYS[k]
-                if not isinstance(v, expected_types):
-                    if k == "min_buffer_pct" and isinstance(v, (int, float, str)):
-                        try:
-                            v = float(v)
-                        except (ValueError, TypeError):
-                            raise ValueError(f"Invalid type for min_buffer_pct: expected numeric, got {type(v).__name__}")
-                    elif k == "auto_relay" and isinstance(v, str):
-                        v = v.lower() in ("true", "1", "yes")
-                    else:
-                        raise ValueError(f"Invalid type for '{k}': expected {expected_types}, got {type(v).__name__}")
+                raise ValueError(f"Unknown or unauthorized configuration key: '{k}'. {schema_hint}")
+            if v is None:
+                raise ValueError(f"Configuration key '{k}' cannot be null. {schema_hint}")
 
-                if k == "min_buffer_pct" and not (0.0 <= float(v) <= 100.0):
-                    raise ValueError(f"min_buffer_pct must be between 0.0 and 100.0, got {v}")
-                if k == "on_no_target" and v not in self.VALID_ON_NO_TARGET:
-                    raise ValueError(f"on_no_target must be one of {self.VALID_ON_NO_TARGET}, got '{v}'")
+            if k == "min_buffer_pct":
+                if isinstance(v, bool):
+                    raise ValueError(f"Invalid type for 'min_buffer_pct': expected number (0..100), got bool ({v}).")
+                if isinstance(v, (int, float, str)):
+                    try:
+                        v = float(v)
+                    except (ValueError, TypeError):
+                        raise ValueError(f"Invalid numeric value for 'min_buffer_pct': {v!r}. Expected 0.0..100.0.")
+                else:
+                    raise ValueError(f"Invalid type for 'min_buffer_pct': expected number, got {type(v).__name__}.")
+                if math.isnan(v) or math.isinf(v) or not (0.0 <= v <= 100.0):
+                    raise ValueError(f"min_buffer_pct must be between 0.0 and 100.0 (finite number), got {v}.")
+            elif k == "auto_relay":
+                if isinstance(v, bool):
+                    pass
+                elif isinstance(v, str) and v.strip().lower() in ("true", "1", "yes", "false", "0", "no"):
+                    v = v.strip().lower() in ("true", "1", "yes")
+                else:
+                    raise ValueError(
+                        f"Invalid value for 'auto_relay': {v!r}. Expected boolean (true/false)."
+                    )
+            elif k == "on_no_target":
+                if not isinstance(v, str) or v not in self.VALID_ON_NO_TARGET:
+                    raise ValueError(
+                        f"on_no_target must be one of {sorted(self.VALID_ON_NO_TARGET)}, got {v!r}."
+                    )
+            validated[k] = v
 
-                cfg[k] = v
-        registry["config"] = cfg
-        self._save_registry(registry)
+        with self._registry_lock():
+            registry = self._load_registry(strict=True)
+            cfg = registry.get("config", {})
+            cfg.update(validated)
+            registry["config"] = cfg
+            self._save_registry(registry)
         return self.get_config()
 
     _PEER_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,39}$")
@@ -199,32 +256,33 @@ class ProfileManager:
         if not (0.5 <= timeout_val <= 30.0):
             raise ValueError(f"Peer timeout must be between 0.5 and 30.0 seconds, got {timeout_val}")
 
-        registry = self._load_registry()
-        raw_peers = registry.get("remote_peers", [])
-        if not isinstance(raw_peers, list):
-            raw_peers = []
+        with self._registry_lock():
+            registry = self._load_registry(strict=True)
+            raw_peers = registry.get("remote_peers", [])
+            if not isinstance(raw_peers, list):
+                raw_peers = []
 
-        existing = next((p for p in raw_peers if isinstance(p, dict) and p.get("id") == pid), None)
-        entry = {
-            "id": pid,
-            "label": (label or (existing.get("label") if existing else None) or pid).strip(),
-            "url": norm_url,
-            "enabled": bool(enabled),
-            "timeout": timeout_val,
-        }
-        if token is not None:
-            if token.strip():
-                entry["token"] = token.strip()
-        elif existing and existing.get("token"):
-            entry["token"] = existing["token"]
+            existing = next((p for p in raw_peers if isinstance(p, dict) and p.get("id") == pid), None)
+            entry = {
+                "id": pid,
+                "label": (label or (existing.get("label") if existing else None) or pid).strip(),
+                "url": norm_url,
+                "enabled": bool(enabled),
+                "timeout": timeout_val,
+            }
+            if token is not None:
+                if token.strip():
+                    entry["token"] = token.strip()
+            elif existing and existing.get("token"):
+                entry["token"] = existing["token"]
 
-        if existing is not None:
-            raw_peers = [entry if (isinstance(p, dict) and p.get("id") == pid) else p for p in raw_peers]
-        else:
-            raw_peers.append(entry)
+            if existing is not None:
+                raw_peers = [entry if (isinstance(p, dict) and p.get("id") == pid) else p for p in raw_peers]
+            else:
+                raw_peers.append(entry)
 
-        registry["remote_peers"] = raw_peers
-        self._save_registry(registry)
+            registry["remote_peers"] = raw_peers
+            self._save_registry(registry)
         return {
             "id": entry["id"],
             "label": entry["label"],
@@ -236,15 +294,16 @@ class ProfileManager:
 
     def remove_remote_peer(self, peer_id: str, purge_cache: bool = True) -> bool:
         pid = self.validate_peer_id(peer_id)
-        registry = self._load_registry()
-        raw_peers = registry.get("remote_peers", [])
-        if not isinstance(raw_peers, list):
-            return False
-        new_peers = [p for p in raw_peers if not (isinstance(p, dict) and p.get("id") == pid)]
-        if len(new_peers) == len(raw_peers):
-            return False
-        registry["remote_peers"] = new_peers
-        self._save_registry(registry)
+        with self._registry_lock():
+            registry = self._load_registry(strict=True)
+            raw_peers = registry.get("remote_peers", [])
+            if not isinstance(raw_peers, list):
+                return False
+            new_peers = [p for p in raw_peers if not (isinstance(p, dict) and p.get("id") == pid)]
+            if len(new_peers) == len(raw_peers):
+                return False
+            registry["remote_peers"] = new_peers
+            self._save_registry(registry)
         if purge_cache:
             cache_file = self.base_dir / "remote_usage_cache" / f"{pid}.json"
             try:
@@ -315,64 +374,65 @@ class ProfileManager:
         inherit_hooks: bool = True,
         copy_mode: bool = False,
     ) -> Dict[str, Any]:
-        registry = self._load_registry()
-        profiles = registry.get("profiles", [])
+        with self._registry_lock():
+            registry = self._load_registry(strict=True)
+            profiles = registry.get("profiles", [])
 
-        # Validate unique name
-        for p in profiles:
-            if p.get("name") == name:
-                raise ValueError(f"Profile with name '{name}' already exists.")
+            # Validate unique name
+            for p in profiles:
+                if p.get("name") == name:
+                    raise ValueError(f"Profile with name '{name}' already exists.")
 
-        # Determine ID
-        if custom_id is not None:
-            new_id = str(custom_id)
-        else:
-            existing_ids = [int(p["id"]) for p in profiles if str(p.get("id", "")).isdigit()]
-            new_id = str(max(existing_ids, default=0) + 1)
-
-        new_profile = {
-            "id": new_id,
-            "name": name,
-            "email": email.strip(),
-            "description": description.strip(),
-            "created_at": datetime.now().isoformat(),
-        }
-
-        # Initialize profile directory & symlinks
-        pdir = self.get_profile_dir(name)
-        self._ensure_profile_links(pdir)
-
-        # Handle configuration inheritance if requested
-        if inherit_from:
-            if inherit_from.lower() == "host":
-                src_gemini = self.real_home / ".gemini"
+            # Determine ID
+            if custom_id is not None:
+                new_id = str(custom_id)
             else:
-                src_p = self.find_profile(inherit_from)
-                if not src_p:
-                    raise ValueError(f"Source profile '{inherit_from}' for inheritance not found.")
-                src_gemini = self.get_profile_dir(src_p["name"]) / ".gemini"
+                existing_ids = [int(p["id"]) for p in profiles if str(p.get("id", "")).isdigit()]
+                new_id = str(max(existing_ids, default=0) + 1)
 
-            if src_gemini.is_dir():
-                inherit_report = inherit_profile_config(
-                    pdir,
-                    src_gemini,
-                    inherit_mcp=inherit_mcp,
-                    inherit_skills=inherit_skills,
-                    inherit_plugins=inherit_plugins,
-                    inherit_settings=inherit_settings,
-                    inherit_hooks=inherit_hooks,
-                    copy_mode=copy_mode,
-                )
-                new_profile["inherited_from"] = inherit_from
-                new_profile["inheritance_report"] = inherit_report
+            new_profile = {
+                "id": new_id,
+                "name": name,
+                "email": email.strip(),
+                "description": description.strip(),
+                "created_at": datetime.now().isoformat(),
+            }
 
-        profiles.append(new_profile)
-        try:
-            profiles = sorted(profiles, key=self._profile_sort_key)
-        except Exception:
-            pass
-        registry["profiles"] = profiles
-        self._save_registry(registry)
+            # Initialize profile directory & symlinks
+            pdir = self.get_profile_dir(name)
+            self._ensure_profile_links(pdir)
+
+            # Handle configuration inheritance if requested
+            if inherit_from:
+                if inherit_from.lower() == "host":
+                    src_gemini = self.real_home / ".gemini"
+                else:
+                    src_p = self.find_profile(inherit_from)
+                    if not src_p:
+                        raise ValueError(f"Source profile '{inherit_from}' for inheritance not found.")
+                    src_gemini = self.get_profile_dir(src_p["name"]) / ".gemini"
+
+                if src_gemini.is_dir():
+                    inherit_report = inherit_profile_config(
+                        pdir,
+                        src_gemini,
+                        inherit_mcp=inherit_mcp,
+                        inherit_skills=inherit_skills,
+                        inherit_plugins=inherit_plugins,
+                        inherit_settings=inherit_settings,
+                        inherit_hooks=inherit_hooks,
+                        copy_mode=copy_mode,
+                    )
+                    new_profile["inherited_from"] = inherit_from
+                    new_profile["inheritance_report"] = inherit_report
+
+            profiles.append(new_profile)
+            try:
+                profiles = sorted(profiles, key=self._profile_sort_key)
+            except Exception:
+                pass
+            registry["profiles"] = profiles
+            self._save_registry(registry)
         return new_profile
 
     def inherit_profile_config(
@@ -415,12 +475,13 @@ class ProfileManager:
         )
 
         # Update registry with inheritance metadata
-        registry = self._load_registry()
-        for p in registry.get("profiles", []):
-            if str(p.get("id")) == str(target["id"]):
-                p["inherited_from"] = source
-                break
-        self._save_registry(registry)
+        with self._registry_lock():
+            registry = self._load_registry(strict=True)
+            for p in registry.get("profiles", []):
+                if str(p.get("id")) == str(target["id"]):
+                    p["inherited_from"] = source
+                    break
+            self._save_registry(registry)
 
         return report
 
@@ -515,45 +576,27 @@ class ProfileManager:
         self._save_registry(registry)
         return target
 
+    def _set_profile_bool_flag(self, identifier: str, field: str, value: bool) -> Dict[str, Any]:
+        with self._registry_lock():
+            registry = self._load_registry(strict=True)
+            profiles = registry.get("profiles", [])
+            norm = str(identifier).strip().lower()
+            for idx, p in enumerate(profiles):
+                if str(p.get("id")).lower() == norm or p.get("name", "").lower() == norm:
+                    p[field] = bool(value)
+                    profiles[idx] = p
+                    registry["profiles"] = profiles
+                    self._save_registry(registry)
+                    return p
+            raise ValueError(f"Profile '{identifier}' not found.")
+
     def set_quota_status(self, identifier: str, weekly_exhausted: bool = True) -> Dict[str, Any]:
         """Sets the weekly quota exhausted flag for a profile."""
-        registry = self._load_registry()
-        profiles = registry.get("profiles", [])
-        target = None
-        target_idx = -1
-        identifier = str(identifier).strip().lower()
-        for idx, p in enumerate(profiles):
-            if str(p.get("id")).lower() == identifier or p.get("name", "").lower() == identifier:
-                target = p
-                target_idx = idx
-                break
-        if target is None:
-            raise ValueError(f"Profile '{identifier}' not found.")
-        target["weekly_quota_exhausted"] = bool(weekly_exhausted)
-        profiles[target_idx] = target
-        registry["profiles"] = profiles
-        self._save_registry(registry)
-        return target
+        return self._set_profile_bool_flag(identifier, "weekly_quota_exhausted", weekly_exhausted)
 
     def set_show_on_dashboard(self, identifier: str, shown: bool) -> Dict[str, Any]:
         """Remember whether this profile's quota is drawn on the dashboard."""
-        registry = self._load_registry()
-        profiles = registry.get("profiles", [])
-        target = None
-        target_idx = -1
-        identifier = str(identifier).strip().lower()
-        for idx, p in enumerate(profiles):
-            if str(p.get("id")).lower() == identifier or p.get("name", "").lower() == identifier:
-                target = p
-                target_idx = idx
-                break
-        if target is None:
-            raise ValueError(f"Profile '{identifier}' not found.")
-        target["show_on_dashboard"] = bool(shown)
-        profiles[target_idx] = target
-        registry["profiles"] = profiles
-        self._save_registry(registry)
-        return target
+        return self._set_profile_bool_flag(identifier, "show_on_dashboard", shown)
 
 
     def import_existing_token(self, profile_identifier: str) -> bool:
