@@ -539,6 +539,67 @@ def test_dispatch_relay_to_multiplexer_herdr(tmp_path, monkeypatch):
     assert ["herdr", "pane", "rename", "wC:p2", f"agy: dst_acc [P2] • {cid[:8]}"] in commands_run
 
 
+def test_dispatch_relay_to_multiplexer_herdr_via_hc_terminal_id(tmp_path, monkeypatch):
+    import shutil
+    import subprocess
+    base_dir = tmp_path / "profiles"
+    mgr = ProfileManager(base_dir=base_dir, real_home=tmp_path)
+    mgr.add_profile("src_acc", "src@example.com")
+    mgr.add_profile("dst_acc", "dst@example.com")
+
+    cid = "test-hc-cid-87654321-abcd"
+    commands_run = []
+
+    monkeypatch.setattr(
+        shutil,
+        "which",
+        lambda cmd: "/usr/bin/herdr" if cmd == "herdr" else ("/usr/local/bin/agy-2" if cmd == "agy-2" else None),
+    )
+    monkeypatch.setattr("agy_multi.manager.find_process_running_conversation", lambda _cid: {"pid": 424242})
+    monkeypatch.setattr("agy_multi.manager.interrupt_process", lambda _pid: True)
+    monkeypatch.setattr(mgr, "_read_proc_environ", lambda _pid: {"HC_TERMINAL_ID": "t8"})
+
+    herdr_output = json.dumps({
+        "result": {
+            "panes": [
+                {
+                    "pane_id": "wM:p1",
+                    "tab_id": "wM:t1",
+                    "label": "other",
+                    "cwd": str(tmp_path),
+                    "focused": True,
+                    "tokens": {"hc_addr": "t1p"},
+                },
+                {
+                    "pane_id": "wE:p1",
+                    "tab_id": "wE:t1",
+                    "label": "stale",
+                    "cwd": "/unrelated",
+                    "focused": False,
+                    "tokens": {"hc_addr": "t8"},
+                },
+            ]
+        }
+    })
+
+    def mock_subprocess_run(cmd, *args, **kwargs):
+        commands_run.append(cmd)
+        if cmd == ["herdr", "pane", "list"]:
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=herdr_output, stderr="")
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", mock_subprocess_run)
+    monkeypatch.setattr("time.sleep", lambda s: None)
+
+    res = mgr.dispatch_relay_to_multiplexer("src_acc", "dst_acc", cid)
+    assert res is not None
+    assert res["multiplexer"] == "herdr"
+    assert res["pane_id"] == "wE:p1"
+    expected_title = f"agy: dst_acc [P2] • {cid[:8]}"
+    assert ["herdr", "pane", "rename", "wE:p1", expected_title] in commands_run
+    assert ["herdr", "tab", "rename", "wE:t1", expected_title] in commands_run
+
+
 def test_dispatch_relay_to_multiplexer_tmux(tmp_path, monkeypatch):
     import shutil
     import subprocess

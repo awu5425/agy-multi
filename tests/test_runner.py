@@ -11,7 +11,7 @@ import pytest
 from pathlib import Path
 from agy_multi.manager import ProfileManager
 from agy_multi.runner import SessionRunner
-from agy_multi.utils import set_terminal_pane_title
+from agy_multi.utils import set_terminal_pane_title, resolve_herdr_context
 
 
 
@@ -157,6 +157,7 @@ def test_set_terminal_pane_title_herdr_tmux_ansi(monkeypatch, capsys):
     # 1. Herdr environment
     monkeypatch.setenv("HERDR_PANE_ID", "wC:p2")
     monkeypatch.setenv("HERDR_TAB_ID", "wC:t2")
+    monkeypatch.delenv("HC_TERMINAL_ID", raising=False)
     monkeypatch.delenv("TMUX", raising=False)
     monkeypatch.delenv("TMUX_PANE", raising=False)
     set_terminal_pane_title("test-title-herdr")
@@ -166,6 +167,8 @@ def test_set_terminal_pane_title_herdr_tmux_ansi(monkeypatch, capsys):
     # 2. Tmux environment
     calls.clear()
     monkeypatch.delenv("HERDR_PANE_ID", raising=False)
+    monkeypatch.delenv("HERDR_TAB_ID", raising=False)
+    monkeypatch.delenv("HC_TERMINAL_ID", raising=False)
     monkeypatch.setenv("TMUX", "1")
     monkeypatch.setenv("TMUX_PANE", "%5")
     set_terminal_pane_title("test-title-tmux")
@@ -174,11 +177,80 @@ def test_set_terminal_pane_title_herdr_tmux_ansi(monkeypatch, capsys):
     # 3. ANSI OSC 2 escape sequence
     calls.clear()
     monkeypatch.delenv("HERDR_PANE_ID", raising=False)
+    monkeypatch.delenv("HERDR_TAB_ID", raising=False)
+    monkeypatch.delenv("HC_TERMINAL_ID", raising=False)
     monkeypatch.delenv("TMUX", raising=False)
     monkeypatch.delenv("TMUX_PANE", raising=False)
     set_terminal_pane_title("test-title-ansi")
     captured = capsys.readouterr()
     assert "\033]2;test-title-ansi\007" in captured.out
+
+
+def test_resolve_herdr_context_and_set_title_via_hc_terminal_id(monkeypatch):
+    import subprocess
+
+    calls = []
+    panes_payload = json.dumps({
+        "result": {
+            "panes": [
+                {
+                    "pane_id": "wM:p1",
+                    "tab_id": "wM:t1",
+                    "focused": True,
+                    "tokens": {"hc_addr": "t1p"},
+                },
+                {
+                    "pane_id": "wE:p1",
+                    "tab_id": "wE:t1",
+                    "focused": False,
+                    "tokens": {"hc_addr": "t8"},
+                },
+            ]
+        }
+    })
+    pane_get_payload = json.dumps({
+        "result": {"pane": {"pane_id": "wC:p2", "tab_id": "wC:t9"}}
+    })
+
+    def mock_run(cmd, *args, **kwargs):
+        calls.append(cmd)
+        if cmd == ["/usr/bin/herdr", "pane", "list"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=panes_payload, stderr="")
+        if cmd == ["/usr/bin/herdr", "pane", "get", "wC:p2"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=pane_get_payload, stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", mock_run)
+    monkeypatch.setattr("shutil.which", lambda cmd: f"/usr/bin/{cmd}" if cmd == "herdr" else None)
+
+    # 1. Resolve and rename via HC_TERMINAL_ID even when another pane is focused
+    monkeypatch.delenv("HERDR_PANE_ID", raising=False)
+    monkeypatch.delenv("HERDR_TAB_ID", raising=False)
+    monkeypatch.setenv("HC_TERMINAL_ID", "t8")
+    monkeypatch.delenv("TMUX", raising=False)
+    monkeypatch.delenv("TMUX_PANE", raising=False)
+
+    assert resolve_herdr_context() == ("wE:p1", "wE:t1")
+    calls.clear()
+    set_terminal_pane_title("agy: panya [P1]")
+    assert ["/usr/bin/herdr", "pane", "rename", "wE:p1", "agy: panya [P1]"] in calls
+    assert ["/usr/bin/herdr", "tab", "rename", "wE:t1", "agy: panya [P1]"] in calls
+    assert not any("wM:p1" in c or "wM:t1" in c for c in calls)
+
+    # 2. Standalone hc terminal (not bound to any Herdr pane) -> no Herdr rename calls
+    calls.clear()
+    monkeypatch.setenv("HC_TERMINAL_ID", "t999")
+    assert resolve_herdr_context() == (None, None)
+    calls.clear()
+    set_terminal_pane_title("agy: standalone [P2]")
+    assert not any(c[1:3] in (["pane", "rename"], ["tab", "rename"]) for c in calls)
+
+    # 3. Direct HERDR_PANE_ID without HERDR_TAB_ID -> resolves tab via `herdr pane get`
+    calls.clear()
+    monkeypatch.setenv("HERDR_PANE_ID", "wC:p2")
+    monkeypatch.delenv("HERDR_TAB_ID", raising=False)
+    monkeypatch.delenv("HC_TERMINAL_ID", raising=False)
+    assert resolve_herdr_context() == ("wC:p2", "wC:t9")
 
 
 def test_cmd_use_and_login_pane_title(tmp_path, monkeypatch):

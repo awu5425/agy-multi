@@ -1437,12 +1437,14 @@ class ProfileManager:
         # 1. Scan for any running OS process or active supervisor associated with this conversation
         running_proc = find_process_running_conversation(conversation_id)
         running_herdr_pane = None
+        running_hc_terminal = None
         running_tmux_pane = None
         running_orca_handle = None
 
         active_sup = self.find_active_supervisor(conversation_id=conversation_id)
         if active_sup and active_sup.get("pane_info"):
             running_herdr_pane = active_sup["pane_info"].get("herdr_pane_id")
+            running_hc_terminal = active_sup["pane_info"].get("hc_terminal_id")
             running_tmux_pane = active_sup["pane_info"].get("tmux_pane")
             running_orca_handle = active_sup["pane_info"].get("orca_terminal_handle")
 
@@ -1451,6 +1453,7 @@ class ProfileManager:
             if pid:
                 env_vars = self._read_proc_environ(pid)
                 running_herdr_pane = running_herdr_pane or env_vars.get("HERDR_PANE_ID")
+                running_hc_terminal = running_hc_terminal or env_vars.get("HC_TERMINAL_ID")
                 running_tmux_pane = running_tmux_pane or env_vars.get("TMUX_PANE")
                 running_orca_handle = running_orca_handle or env_vars.get("ORCA_TERMINAL_HANDLE")
 
@@ -1474,8 +1477,12 @@ class ProfileManager:
                         if not pid_val:
                             continue
                         score = 0
-                        # Priority 1: Exact PID environment match
-                        if running_herdr_pane and pid_val == running_herdr_pane:
+                        # Priority 1: Exact PID environment match (HERDR_PANE_ID or HC_TERMINAL_ID -> tokens.hc_addr)
+                        tokens = p.get("tokens")
+                        hc_addr = str(tokens.get("hc_addr") or "").strip() if isinstance(tokens, dict) else ""
+                        if (running_herdr_pane and pid_val == running_herdr_pane) or (
+                            running_hc_terminal and hc_addr == running_hc_terminal
+                        ):
                             score += 1000
                         # Priority 2: Herdr agent_session exact value
                         agent_sess = p.get("agent_session")

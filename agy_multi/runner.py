@@ -18,6 +18,7 @@ from .manager import ProfileManager
 from .usage import bucket_is_depleted, get_profile_usage
 from .utils import (
     find_process_running_conversation,
+    resolve_herdr_context,
     set_terminal_pane_title,
     build_profile_env,
     restore_terminal,
@@ -300,14 +301,16 @@ class SessionRunner:
 
                 # Register active supervisor & set terminal pane title
                 cid = getattr(self, "_external_relay_cid", None) or self._extract_conversation_id(current_args)
+                herdr_pane_id, herdr_tab_id = resolve_herdr_context()
                 self.manager.register_active_supervisor(
                     pid=os.getpid(),
                     profile_name=curr_profile["name"],
                     profile_id=curr_profile["id"],
                     conversation_id=cid,
                     pane_info={
-                        "herdr_pane_id": os.environ.get("HERDR_PANE_ID"),
-                        "herdr_tab_id": os.environ.get("HERDR_TAB_ID"),
+                        "herdr_pane_id": herdr_pane_id,
+                        "herdr_tab_id": herdr_tab_id,
+                        "hc_terminal_id": os.environ.get("HC_TERMINAL_ID"),
                         "tmux_pane": os.environ.get("TMUX_PANE"),
                         "orca_terminal_handle": os.environ.get("ORCA_TERMINAL_HANDLE"),
                         "orca_tab_id": os.environ.get("ORCA_TAB_ID"),

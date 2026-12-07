@@ -13,7 +13,7 @@ import subprocess
 import secrets
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, Any, Optional, List, Union
+from typing import Dict, Any, Optional, List, Union, Tuple, Mapping
 from contextlib import contextmanager
 import signal
 
@@ -988,12 +988,92 @@ def find_orca_binary() -> Optional[str]:
     return None
 
 
+def resolve_herdr_context(
+    env: Optional[Mapping[str, str]] = None,
+    herdr_bin: Optional[str] = None,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Resolve current Herdr (pane_id, tab_id) from env or HC_TERMINAL_ID via `herdr pane list`.
+
+    Supports both:
+    - Direct Herdr panes (`HERDR_PANE_ID` / `HERDR_TAB_ID`)
+    - `herdr-core` / `herdr-bridge` hosted panes (`HC_TERMINAL_ID` matched against `tokens.hc_addr`)
+    """
+    src_env = env if env is not None else os.environ
+    herdr_pane_id = (src_env.get("HERDR_PANE_ID") or "").strip() or None
+    herdr_tab_id = (src_env.get("HERDR_TAB_ID") or "").strip() or None
+    hc_terminal_id = (src_env.get("HC_TERMINAL_ID") or "").strip() or None
+
+    if not herdr_pane_id and not herdr_tab_id and not hc_terminal_id:
+        return None, None
+
+    if herdr_pane_id and herdr_tab_id:
+        return herdr_pane_id, herdr_tab_id
+
+    bin_path = herdr_bin or shutil.which("herdr")
+    if not bin_path:
+        return herdr_pane_id, herdr_tab_id
+
+    # Case 1: Have HERDR_PANE_ID, missing HERDR_TAB_ID -> lookup via `herdr pane get`
+    if herdr_pane_id and not herdr_tab_id:
+        try:
+            r = subprocess.run(
+                [bin_path, "pane", "get", herdr_pane_id],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=1.0,
+                check=False,
+            )
+            if r.returncode == 0 and r.stdout:
+                p_data = json.loads(r.stdout)
+                tab_id = p_data.get("result", {}).get("pane", {}).get("tab_id")
+                if tab_id:
+                    herdr_tab_id = str(tab_id)
+        except Exception:
+            pass
+        return herdr_pane_id, herdr_tab_id
+
+    # Case 2: Running inside herdr-core / herdr-bridge (`HC_TERMINAL_ID` set, `HERDR_PANE_ID` unset)
+    if not herdr_pane_id and hc_terminal_id:
+        try:
+            r = subprocess.run(
+                [bin_path, "pane", "list"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=1.5,
+                check=False,
+            )
+            if r.returncode == 0 and r.stdout:
+                data = json.loads(r.stdout)
+                panes = data.get("result", {}).get("panes", [])
+                if isinstance(panes, list):
+                    for p in panes:
+                        if not isinstance(p, dict):
+                            continue
+                        tokens = p.get("tokens")
+                        if isinstance(tokens, dict) and str(tokens.get("hc_addr") or "").strip() == hc_terminal_id:
+                            pid_val = str(p.get("pane_id") or "").strip() or None
+                            tid_val = str(p.get("tab_id") or "").strip() or None
+                            if pid_val:
+                                herdr_pane_id = pid_val
+                            if not herdr_tab_id and tid_val:
+                                herdr_tab_id = tid_val
+                            break
+        except Exception:
+            pass
+
+    return herdr_pane_id, herdr_tab_id
+
+
 def set_terminal_pane_title(title: str) -> None:
     """Sets terminal pane / window title across multiple multiplexers and standard terminals.
 
     Supports:
     1. Orca: `orca terminal rename [--terminal <handle>] --title <title>` if running in Orca client.
-    2. Herdr: `herdr pane rename <HERDR_PANE_ID> <title>` if HERDR_PANE_ID is set.
+    2. Herdr: `herdr pane rename` + `herdr tab rename` via `HERDR_PANE_ID`/`HERDR_TAB_ID` or `HC_TERMINAL_ID`.
     3. Tmux / Rmux: `tmux select-pane -t <TMUX_PANE> -T <title>` if TMUX / TMUX_PANE is set.
     4. Windows Win32 API: `SetConsoleTitleW(title)`
     5. Universal ANSI / OSC 0 and OSC 2 sequence: `\033]0;...\007\033]2;...\007` to stdout.
@@ -1025,29 +1105,11 @@ def set_terminal_pane_title(title: str) -> None:
             except Exception:
                 pass
 
-    # 2. Herdr pane & tab rename
-    herdr_pane_id = os.environ.get("HERDR_PANE_ID")
-    herdr_tab_id = os.environ.get("HERDR_TAB_ID")
-    if herdr_pane_id or herdr_tab_id:
+    # 2. Herdr pane & tab rename (direct HERDR_PANE_ID/HERDR_TAB_ID or herdr-core HC_TERMINAL_ID)
+    if os.environ.get("HERDR_PANE_ID") or os.environ.get("HERDR_TAB_ID") or os.environ.get("HC_TERMINAL_ID"):
         herdr_bin = shutil.which("herdr")
         if herdr_bin:
-            if not herdr_tab_id and herdr_pane_id:
-                try:
-                    r = subprocess.run(
-                        [herdr_bin, "pane", "get", herdr_pane_id],
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        timeout=1.0,
-                        check=False
-                    )
-                    if r.returncode == 0 and r.stdout:
-                        p_data = json.loads(r.stdout)
-                        herdr_tab_id = p_data.get("result", {}).get("pane", {}).get("tab_id")
-                except Exception:
-                    pass
-
+            herdr_pane_id, herdr_tab_id = resolve_herdr_context(herdr_bin=herdr_bin)
             if herdr_pane_id:
                 try:
                     subprocess.run(
