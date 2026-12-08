@@ -648,5 +648,114 @@ def test_usage_scan_tags_subagent_conversations(tmp_path):
     assert scanned["stats_all"]["requests"] == 2
 
 
+def test_auto_relay_and_cooldown_exclude_hidden_profiles_by_default(tmp_path, monkeypatch):
+    mock_home = tmp_path / "home"
+    mock_home.mkdir()
+    base_dir = tmp_path / "profiles"
+
+    mgr = ProfileManager(base_dir=base_dir, real_home=mock_home)
+    mgr.add_profile("src", "src@example.com", custom_id="1")
+    mgr.add_profile("hidden_acc", "hidden@example.com", custom_id="5")
+    mgr.add_profile("visible_acc", "visible@example.com", custom_id="2")
+    mgr.set_show_on_dashboard("hidden_acc", False)
+
+    for name in ("hidden_acc", "visible_acc"):
+        tok_file = mgr.get_token_path(name)
+        tok_file.parent.mkdir(parents=True, exist_ok=True)
+        tok_file.write_text(json.dumps({
+            "token": {
+                "access_token": "valid_token",
+                "refresh_token": "valid_refresh",
+                "expiry": "2099-01-01T00:00:00Z",
+            }
+        }), encoding="utf-8")
+
+    monkeypatch.setattr("agy_multi.manager.get_profile_active_pids", lambda _d: [])
+
+    # Hidden account has higher quota & earlier reset, yet default selectors must exclude it
+    reset_by_name = {
+        "hidden_acc": 4102444800.0,
+        "visible_acc": 4102446000.0,
+        "src": 4102448400.0,
+    }
+
+    def mock_usage(p, min_buffer_pct=0.0):
+        is_hidden = p["name"] == "hidden_acc"
+        return {
+            "usability": {"code": "READY", "is_usable": True, "is_target_eligible": True},
+            "official_quota": {
+                "groups": {
+                    "gemini": {
+                        "buckets": {
+                            "gemini-5h": {
+                                "remainingPct": 100.0 if is_hidden else 50.0,
+                                "resetTs": reset_by_name[p["name"]],
+                            },
+                            "gemini-weekly": {"remainingPct": 100.0 if is_hidden else 50.0},
+                        }
+                    }
+                }
+            },
+        }
+
+    monkeypatch.setattr("agy_multi.usage.get_profile_usage", mock_usage)
+
+    best_default = mgr.get_best_relay_target("src", require_idle=True)
+    assert best_default is not None
+    assert best_default["name"] == "visible_acc"
+
+    # Explicit opt-in can still consider hidden profiles
+    best_with_hidden = mgr.get_best_relay_target("src", require_idle=True, require_visible_on_dashboard=False)
+    assert best_with_hidden is not None
+    assert best_with_hidden["name"] == "hidden_acc"
+
+    # Cooldown reset wakeup must also skip hidden profiles by default
+    earliest = mgr.get_earliest_cooldown_reset()
+    assert earliest is not None
+    assert earliest["name"] == "visible_acc"
+
+
+def test_remove_profile_and_cmd_remove(tmp_path, monkeypatch):
+    import argparse
+    from agy_multi.cli import cmd_install_helpers, cmd_remove
+
+    mock_home = tmp_path / "home"
+    mock_home.mkdir()
+    base_dir = tmp_path / "profiles"
+
+    mgr = ProfileManager(base_dir=base_dir, real_home=mock_home)
+    mgr.add_profile("keep_acc", "keep@example.com", custom_id="1")
+    mgr.add_profile("rm_acc5", "rm5@example.com", custom_id="5")
+    mgr.add_profile("rm_acc6", "rm6@example.com", custom_id="6")
+
+    cmd_install_helpers(mgr, argparse.Namespace(), quiet=True)
+    local_bin = mock_home / ".local" / "bin"
+    assert (local_bin / "agy-5").is_file()
+    assert (local_bin / "agy-rm_acc5").is_file()
+    assert (local_bin / "agy-6").is_file()
+
+    # Refuse removal while active process is running
+    monkeypatch.setattr(
+        "agy_multi.manager.get_profile_active_pids",
+        lambda pdir: [4242] if "rm_acc5" in str(pdir) else [],
+    )
+    with pytest.raises(ValueError, match="active processes"):
+        mgr.remove_profile("5")
+
+    # Once idle, cmd_remove removes both 5 and 6 and refreshes shortcuts
+    monkeypatch.setattr("agy_multi.manager.get_profile_active_pids", lambda _d: [])
+    ret = cmd_remove(mgr, argparse.Namespace(identifiers=["5", "6"], delete_data=False))
+    assert ret == 0
+    remaining_ids = [p["id"] for p in mgr.list_profiles()]
+    assert remaining_ids == ["1"]
+    assert not (local_bin / "agy-5").exists()
+    assert not (local_bin / "agy-rm_acc5").exists()
+    assert not (local_bin / "agy-6").exists()
+    assert (local_bin / "agy-1").is_file()
+    # On-disk directory preserved unless --delete-data is set
+    assert (base_dir / "rm_acc5").is_dir()
+
+
+
 
 

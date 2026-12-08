@@ -599,6 +599,49 @@ class ProfileManager:
         """Remember whether this profile's quota is drawn on the dashboard."""
         return self._set_profile_bool_flag(identifier, "show_on_dashboard", shown)
 
+    def remove_profile(self, identifier: str, delete_data: bool = False) -> Dict[str, Any]:
+        """
+        Removes a profile from the registry (refusing if active processes are running).
+        Keeps the on-disk profile directory intact unless delete_data=True.
+        """
+        with self._registry_lock():
+            registry = self._load_registry(strict=True)
+            profiles = registry.get("profiles", [])
+            norm = str(identifier).strip().lower()
+            target_idx = None
+            for idx, p in enumerate(profiles):
+                if str(p.get("id")).lower() == norm or p.get("name", "").lower() == norm:
+                    target_idx = idx
+                    break
+            if target_idx is None:
+                raise ValueError(f"Profile '{identifier}' not found.")
+
+            target = profiles[target_idx]
+            pdir = self.get_profile_dir(target["name"])
+            active_pids = get_profile_active_pids(pdir)
+            if active_pids:
+                raise ValueError(
+                    f"Profile '{target['name']}' (ID: {target['id']}) has active processes "
+                    f"({', '.join(map(str, active_pids))}). Stop them before removing."
+                )
+
+            removed = profiles.pop(target_idx)
+            registry["profiles"] = profiles
+            self._save_registry(registry)
+
+        data_deleted = False
+        if delete_data and pdir.exists():
+            resolved_base = self.base_dir.resolve()
+            resolved_pdir = pdir.resolve()
+            if resolved_pdir.parent == resolved_base and resolved_pdir != resolved_base:
+                shutil.rmtree(resolved_pdir)
+                data_deleted = True
+
+        result = dict(removed)
+        result["profile_dir"] = str(pdir)
+        result["data_deleted"] = data_deleted
+        return result
+
 
     def import_existing_token(self, profile_identifier: str) -> bool:
         """Imports host's active token into the specified profile if valid."""
@@ -1153,7 +1196,7 @@ class ProfileManager:
         exclude_identifier: Optional[str] = None,
         min_buffer_pct: Optional[float] = None,
         require_idle: bool = False,
-        require_visible_on_dashboard: bool = False
+        require_visible_on_dashboard: bool = True
     ) -> Optional[Dict[str, Any]]:
         """
         Intelligently finds the best target profile to relay a conversation to:
@@ -1162,7 +1205,7 @@ class ProfileManager:
         3. Excludes exclude_identifier (source profile).
         4. Excludes profiles where 5H quota <= min_buffer_pct (reserve quota threshold).
         5. If require_idle=True, excludes profiles with active_pids > 0.
-        6. If require_visible_on_dashboard=True, excludes profiles hidden from dashboard.
+        6. By default (require_visible_on_dashboard=True), excludes profiles hidden from dashboard.
         7. Prioritizes profiles with READY status and lowest active load / highest quota.
         """
         if min_buffer_pct is None:
@@ -1242,16 +1285,18 @@ class ProfileManager:
 
     find_best_relay_candidate = get_best_relay_target
 
-    def get_earliest_cooldown_reset(self) -> Optional[Dict[str, Any]]:
+    def get_earliest_cooldown_reset(self, require_visible_on_dashboard: bool = True) -> Optional[Dict[str, Any]]:
         """
         Finds the profile that will reset its 5H quota earliest in the future.
         Returns dict with profile name, id, reset_ts, and remaining_seconds.
         """
-        from .usage import get_profile_usage
+        from .usage import get_profile_usage, profile_on_dashboard
         profiles = self.list_profiles()
         now = time.time()
         earliest = None
         for p in profiles:
+            if require_visible_on_dashboard and not profile_on_dashboard(p):
+                continue
             usage = get_profile_usage(p)
             oq = usage.get("official_quota", {})
             gemini_q = oq.get("groups", {}).get("gemini", {}).get("buckets", {})

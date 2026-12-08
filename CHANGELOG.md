@@ -7,7 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **账号移除命令 (`agy-multi remove / rm / del`)**:
+  - 新增 `ProfileManager.remove_profile()` 与 `agy-multi remove <id|name>... [--delete-data]`，支持从注册表安全移除账号并自动清理/重建 `~/.local/bin/agy-*` 快捷命令；若账号存在运行中进程则拒绝移除，且默认保留本地 profile 目录以防误删历史会话（需显式 `--delete-data` 才清理目录）。
+
 ### Changed
+- **自动接力与冷却唤醒默认排除看板隐藏账号**:
+  - `ProfileManager.get_best_relay_target()` 与 `get_earliest_cooldown_reset()` 的 `require_visible_on_dashboard` 参数默认改为 `True`，使 `SessionRunner` 自动切号、CLI `agy-multi relay` / `status` 与 Web 看板筛选口径保持一致，不再将 `show_on_dashboard=False` 的隐藏账号纳入自动调度；`relay --list-candidates` 同步标注隐藏账号。
 - **终端与移动端会话标题统一为「项目名 · 智能体账号」格式 (`format_terminal_title`)**:
   - 统一 `SessionRunner`、`cmd_run`、`cmd_relay`、`cmd_use`、`cmd_login`、`cmd_wt` 及多路复用器接力调度中的标题格式为 `<project> · agy: <profile> [P<id>]`（处于 `$HOME` 或根目录时自动省略项目前缀），确保桌面端与手机端（Herdr / `hc`）都能同时直观看到项目名与当前 `agy` 账号。
   - 修复 `tests/test_windows.py::test_set_terminal_pane_title` 未隔离 `HC_TERMINAL_ID` / `HERDR_*` 等环境变量导致本地跑测污染当前窗格标题的问题。

@@ -481,6 +481,7 @@ def cmd_relay(manager: ProfileManager, args: argparse.Namespace, remaining_args:
         )
         best_name = best_cand["name"] if best_cand else None
 
+        from .usage import profile_on_dashboard
         profiles = manager.list_profiles()
         headers = ["ID", "Name", "Target Email", "Status", "Gemini 5H Rem", "Gemini Wk Rem", "Claude Wk Rem", "PIDs", "Relay Suitability"]
         rows = []
@@ -490,6 +491,10 @@ def cmd_relay(manager: ProfileManager, args: argparse.Namespace, remaining_args:
             is_valid = p.get("auth", {}).get("is_valid", False)
             if not is_valid:
                 rows.append([p["id"], p["name"], p["email"], f"{RED}○ Not Auth{RESET}", "-", "-", "-", "idle", f"{RED}Ineligible (Not logged in){RESET}"])
+                continue
+            if not profile_on_dashboard(p):
+                pids_str = ", ".join(map(str, p.get("active_pids", []))) if p.get("active_pids") else "idle"
+                rows.append([p["id"], p["name"], p["email"], f"{GREEN}● Logged In{RESET}", "-", "-", "-", pids_str, f"{YELLOW}⊘ Hidden (excluded from auto-relay){RESET}"])
                 continue
 
             u = get_profile_usage(p, min_buffer_pct=min_buffer)
@@ -1125,6 +1130,35 @@ def cmd_edit(manager: ProfileManager, args: argparse.Namespace) -> int:
         return 1
 
 
+def cmd_remove(manager: ProfileManager, args: argparse.Namespace) -> int:
+    identifiers = list(getattr(args, "identifiers", []) or [])
+    if not identifiers:
+        print(f"{RED}Error: Specify at least one profile ID or name to remove.{RESET}")
+        return 1
+
+    delete_data = bool(getattr(args, "delete_data", False))
+    removed_any = False
+    had_error = False
+    for ident in identifiers:
+        try:
+            removed = manager.remove_profile(ident, delete_data=delete_data)
+            removed_any = True
+            print(f"{GREEN}✓ Removed profile [{removed['id']}] {removed['name']}{RESET}")
+            if removed.get("data_deleted"):
+                print(f"  Deleted profile directory: {removed['profile_dir']}")
+            else:
+                print(f"  Profile directory preserved on disk: {removed['profile_dir']} (use --delete-data to delete)")
+        except Exception as e:
+            had_error = True
+            print(f"{RED}Error removing profile '{ident}': {e}{RESET}")
+
+    if removed_any:
+        cmd_install_helpers(manager, args, quiet=True)
+        print(f"{CYAN}✓ Refreshed agy-* shortcuts.{RESET}")
+
+    return 1 if had_error else 0
+
+
 def cmd_install_helpers(manager: ProfileManager, args: argparse.Namespace, quiet: bool = False) -> int:
     """Installs agy-multi and shortcut scripts to ~/.local/bin/"""
     local_bin = manager.real_home / ".local" / "bin"
@@ -1710,6 +1744,11 @@ def main():
     p_edit.add_argument("--region-restricted", action="store_true", help="Mark profile as region-restricted (excluded from auto-relay)")
     p_edit.add_argument("--no-region-restricted", action="store_true", help="Clear region-restricted mark")
 
+    # remove / rm / del
+    p_remove = subparsers.add_parser("remove", aliases=["rm", "del"], help="Remove one or more profiles from registry and refresh shortcuts")
+    p_remove.add_argument("identifiers", nargs="+", help="Profile ID(s) or name(s) to remove")
+    p_remove.add_argument("--delete-data", action="store_true", help="Also delete the on-disk profile directory under ~/.gemini-profiles")
+
     # install
     subparsers.add_parser("install", help="Install global commands and agy-N shortcuts")
 
@@ -1847,6 +1886,8 @@ def main():
         sys.exit(cmd_inherit(manager, args))
     elif args.command in ("edit", "update"):
         sys.exit(cmd_edit(manager, args))
+    elif args.command in ("remove", "rm", "del"):
+        sys.exit(cmd_remove(manager, args))
     elif args.command == "creds":
         sys.exit(cmd_creds(manager, args))
     elif args.command in ("wt", "split", "tab", "new-tab"):
