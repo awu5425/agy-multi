@@ -506,16 +506,40 @@ def scan_conversations_dir(
     convos_dir = data_dir / "conversations"
     summaries_db = data_dir / "conversation_summaries.db"
 
-    convo_titles: Dict[str, Dict[str, str]] = {}
+    convo_titles: Dict[str, Dict[str, Any]] = {}
     if include_conversations and summaries_db.is_file():
         try:
             conn = sqlite3.connect(f"file:{summaries_db.resolve()}?mode=ro", uri=True, timeout=5.0)
             cur = conn.cursor()
-            cur.execute("SELECT conversation_id, title, last_modified_time FROM conversation_summaries;")
-            for cid, title, last_mod in cur.fetchall():
+            cols = {r[1] for r in cur.execute("PRAGMA table_info(conversation_summaries);").fetchall()}
+            has_parent_col = "parent_conversation_id" in cols
+            has_depth_col = "nesting_depth" in cols
+            select_cols = ["conversation_id", "title", "last_modified_time"]
+            if has_parent_col:
+                select_cols.append("parent_conversation_id")
+            if has_depth_col:
+                select_cols.append("nesting_depth")
+            cur.execute(f"SELECT {', '.join(select_cols)} FROM conversation_summaries;")
+            for row in cur.fetchall():
+                cid = row[0]
+                title = row[1]
+                last_mod = row[2]
+                idx = 3
+                parent_id = ""
+                depth = 0
+                if has_parent_col:
+                    parent_id = str(row[idx] or "").strip()
+                    idx += 1
+                if has_depth_col:
+                    try:
+                        depth = int(row[idx] or 0)
+                    except (TypeError, ValueError):
+                        depth = 0
                 convo_titles[cid] = {
                     "title": title or "Untitled Conversation",
                     "last_modified": last_mod or "",
+                    "is_subagent": bool(parent_id or depth > 0),
+                    "parent_conversation_id": parent_id,
                 }
             conn.close()
         except Exception:
@@ -657,6 +681,8 @@ def scan_conversations_dir(
                     "id": cid,
                     "title": meta_info["title"],
                     "last_modified": meta_info["last_modified"],
+                    "is_subagent": bool(meta_info.get("is_subagent", False)),
+                    "parent_conversation_id": meta_info.get("parent_conversation_id", ""),
                     "requests": convo_reqs,
                     "prompt_tokens": convo_prompt,
                     "candidate_tokens": convo_candidate,
@@ -6879,8 +6905,19 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
       const acc = data.accounts.find(a => a.name === srcName);
       if (!acc || !acc.active_pids || acc.active_pids.length === 0) return;
       const convos = acc ? acc.conversations : [];
-      const cid = convos.length ? convos[0].id : '';
-      const title = convos.length ? (convos[0].title || 'Active Session') : 'Current Task';
+      let targetConvo = convos.find(c => !c.is_subagent) || null;
+      if (convos.length && convos[0].is_subagent && convos[0].parent_conversation_id) {{
+        const byId = new Map(convos.map(c => [c.id, c]));
+        let cur = convos[0];
+        const visited = new Set();
+        while (cur && cur.is_subagent && cur.parent_conversation_id && !visited.has(cur.id)) {{
+          visited.add(cur.id);
+          cur = byId.get(cur.parent_conversation_id);
+        }}
+        if (cur && !cur.is_subagent) targetConvo = cur;
+      }}
+      const cid = targetConvo ? targetConvo.id : '';
+      const title = targetConvo ? (targetConvo.title || 'Active Session') : 'Current Task';
       openRelayModal(srcName, cid, encodeURIComponent(title));
     }}
 

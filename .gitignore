@@ -34,3 +34,10 @@ usage_dashboard.html
 build/
 dist/
 *.egg-info/
+
+# Graphify working cache & temp files (keep graphify-out reports/graphs)
+.graphify_*.json
+.graphify_*.txt
+graphify-out/cache/
+graphify-out/.graphify_*
+graphify-out/manifest.json

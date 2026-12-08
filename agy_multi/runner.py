@@ -12,6 +12,7 @@ import signal
 import threading
 import subprocess
 from datetime import datetime
+from pathlib import Path
 from typing import Dict, Any, Optional, List
 
 from .manager import ProfileManager
@@ -57,11 +58,69 @@ class SessionRunner:
         self._next_profile: Optional[Dict[str, Any]] = None
         self._external_relay_target: Optional[Dict[str, Any]] = None
         self._external_relay_cid: Optional[str] = None
+        self._last_child_cid: Optional[str] = None
+        self._curr_profile_name: Optional[str] = None
+
+    def _detect_child_conversation_id(self, profile_name: Optional[str]) -> Optional[str]:
+        """
+        Inspects open conversation DB fds of child_proc (Linux /proc) and resolves to
+        the top-level (non-subagent) root conversation ID.
+        """
+        proc = self.child_proc
+        pid = getattr(proc, "pid", None)
+        poll_fn = getattr(proc, "poll", None)
+        if not proc or not pid or not profile_name or not self.manager:
+            return None
+        if callable(poll_fn) and poll_fn() is not None:
+            return None
+
+        fd_dir = Path(f"/proc/{pid}/fd")
+        if not fd_dir.is_dir():
+            return None
+
+        open_cids: List[str] = []
+        seen = set()
+        try:
+            for fd in fd_dir.iterdir():
+                try:
+                    target = os.readlink(fd)
+                except OSError:
+                    continue
+                if "/conversations/" not in target:
+                    continue
+                name = os.path.basename(target)
+                if name.endswith(".db"):
+                    cid = name[:-3]
+                elif name.endswith(".db-wal") or name.endswith(".db-shm"):
+                    cid = name[:-7]
+                else:
+                    continue
+                if cid and cid not in seen:
+                    seen.add(cid)
+                    open_cids.append(cid)
+        except OSError:
+            return None
+
+        if not open_cids:
+            return None
+
+        resolved_roots: List[str] = []
+        for cid in open_cids:
+            info = self.manager.resolve_root_conversation(profile_name, cid)
+            if not info["is_subagent"]:
+                return cid
+            if info["root_db_exists"] and info["id"]:
+                resolved_roots.append(info["id"])
+
+        return resolved_roots[0] if resolved_roots else None
 
     def _interrupt_child(self) -> None:
         """Cross-platform gentle interrupt or termination of child_proc."""
         if not self.child_proc or self.child_proc.poll() is not None:
             return
+        detected = self._detect_child_conversation_id(self._curr_profile_name)
+        if detected:
+            self._last_child_cid = detected
         try:
             if sys.platform == "win32":
                 # Terminate child process tree to release console handles cleanly
@@ -152,6 +211,10 @@ class SessionRunner:
 
             if not self.child_proc or self.child_proc.poll() is not None:
                 break
+
+            detected = self._detect_child_conversation_id(curr_profile["name"])
+            if detected:
+                self._last_child_cid = detected
 
             # Poll official quota
             try:
@@ -249,6 +312,8 @@ class SessionRunner:
             self._relay_requested = False
             self._next_profile = None
             self._relay_notice = None
+            self._last_child_cid = None
+            self._curr_profile_name = curr_profile["name"]
 
             # Check if current profile is already exhausted before starting
             try:
@@ -272,6 +337,7 @@ class SessionRunner:
                         alt = self.manager.get_best_relay_target(curr_profile["name"], min_buffer_pct=self.min_buffer_pct, require_idle=True)
                         if alt:
                             curr_profile = alt
+                            self._curr_profile_name = curr_profile["name"]
                             print(f"{GREEN}[agy-multi] 自动切换至就绪账号 [{curr_profile['name']}] (ID: {curr_profile['id']}){RESET}")
                         else:
                             if self.on_no_target == "burn_buffer" and g_5h_rem > 0:
@@ -406,9 +472,15 @@ class SessionRunner:
 
             # Case C: Relay requested but no target available yet (Pause & Wait for idle account or reset)
             if self._relay_requested and not self._next_profile:
-                target_cid = self._extract_conversation_id(current_args)
+                target_cid = self._extract_conversation_id(current_args) or self._last_child_cid
+                if target_cid:
+                    resolved = self.manager.resolve_root_conversation(curr_profile["name"], target_cid)
+                    if resolved["is_subagent"]:
+                        target_cid = resolved["id"] if (resolved["id"] and resolved["root_db_exists"]) else None
                 if not target_cid:
-                    recent = self.manager.get_most_recent_conversation(curr_profile["name"])
+                    recent = self.manager.get_most_recent_conversation(
+                        curr_profile["name"], workspace_path=os.getcwd()
+                    )
                     target_cid = recent["id"] if recent else None
                 wait_start_ts = time.time()
 
@@ -532,19 +604,31 @@ class SessionRunner:
 
                 if target_p["name"] != curr_profile["name"]:
                     # Determine conversation ID to relay
-                    cid = getattr(self, "_external_relay_cid", None) or self._extract_conversation_id(current_args)
+                    cid = (
+                        getattr(self, "_external_relay_cid", None)
+                        or self._extract_conversation_id(current_args)
+                        or self._last_child_cid
+                    )
                     if not cid:
-                        recent = self.manager.get_most_recent_conversation(curr_profile["name"])
+                        recent = self.manager.get_most_recent_conversation(
+                            curr_profile["name"], workspace_path=os.getcwd()
+                        )
                         cid = recent["id"] if recent else None
 
                     if cid:
                         try:
-                            self.manager.relay_conversation(
+                            res = self.manager.relay_conversation(
                                 curr_profile["name"],
                                 target_p["name"],
                                 cid,
                                 sync_brain=True
                             )
+                            cid = res["conversation_id"]
+                            if res.get("resolved_from_subagent"):
+                                print(
+                                    f"\n{YELLOW}[agy-multi] ℹ️ 检测到子代理会话 [{res['resolved_from_subagent'][:8]}...]，"
+                                    f"已自动解析为主会话 [{cid[:8]}...] 进行接力。{RESET}"
+                                )
                             print(f"\n{GREEN}[agy-multi] ✅ 会话已成功迁移至账号 [{target_p['name']}] (ID: {target_p['id']}){RESET}")
                             print(f"{CYAN}[agy-multi] ⚡ 正在无缝接续会话 [{cid[:8]}...] 继续工作...{RESET}\n", flush=True)
 
@@ -576,6 +660,7 @@ class SessionRunner:
                 curr_profile = target_p
                 self._external_relay_target = None
                 self._external_relay_cid = None
+                self._last_child_cid = None
                 time.sleep(1.0)
                 continue
 

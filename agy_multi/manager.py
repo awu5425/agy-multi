@@ -19,7 +19,7 @@ import urllib.parse
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any, Optional, List, Tuple
 
 from .utils import (
     sync_profile_environment,
@@ -803,42 +803,303 @@ class ProfileManager:
             set_terminal_pane_title(f"agy: {p['name']} [P{p['id']}] [unauth]")
             return False
 
-    def get_most_recent_conversation(self, profile_name: str) -> Optional[Dict[str, Any]]:
-        """Retrieves the most recently modified conversation in the profile."""
+    @staticmethod
+    def _normalize_workspace_path(path_or_uri: Any) -> str:
+        text = str(path_or_uri or "").strip()
+        if text.startswith("file://"):
+            text = urllib.parse.unquote(text[7:])
+        if not text:
+            return ""
+        try:
+            return os.path.normpath(text)
+        except Exception:
+            return text.rstrip("/\\")
+
+    @classmethod
+    def _workspace_uris_match(cls, workspace_uris_raw: Any, workspace_path: str) -> bool:
+        target = cls._normalize_workspace_path(workspace_path)
+        if not target or not workspace_uris_raw:
+            return False
+        uris: List[str] = []
+        if isinstance(workspace_uris_raw, str):
+            raw_str = workspace_uris_raw.strip()
+            if raw_str.startswith("["):
+                try:
+                    parsed = json.loads(raw_str)
+                    if isinstance(parsed, list):
+                        uris = [str(u) for u in parsed if u]
+                except Exception:
+                    uris = [raw_str]
+            elif raw_str:
+                uris = [raw_str]
+        elif isinstance(workspace_uris_raw, list):
+            uris = [str(u) for u in workspace_uris_raw if u]
+        return any(cls._normalize_workspace_path(u) == target for u in uris)
+
+    def _load_conversation_summary_rows(
+        self, profile_name: str
+    ) -> Tuple[List[Dict[str, Any]], Dict[str, Dict[str, Any]], Dict[str, str]]:
+        """
+        Loads conversation_summaries rows ordered by last_modified_time DESC,
+        along with an id->row map and child->parent relationship map.
+        """
+        pdir = self.get_profile_dir(profile_name)
+        summaries_db = pdir / ".gemini" / "antigravity-cli" / "conversation_summaries.db"
+        ordered_rows: List[Dict[str, Any]] = []
+        by_id: Dict[str, Dict[str, Any]] = {}
+        parents_map: Dict[str, str] = {}
+
+        if not summaries_db.is_file():
+            return ordered_rows, by_id, parents_map
+
+        conn = None
+        try:
+            conn = sqlite3.connect(f"file:{summaries_db.resolve()}?mode=ro", uri=True, timeout=5.0)
+            conn.row_factory = sqlite3.Row
+            cur = conn.cursor()
+
+            cols = {r[1] for r in cur.execute("PRAGMA table_info(conversation_summaries);").fetchall()}
+            has_parent_col = "parent_conversation_id" in cols
+            has_depth_col = "nesting_depth" in cols
+            has_agent_col = "agent_name" in cols
+
+            select_cols = ["conversation_id", "title", "last_modified_time", "workspace_uris"]
+            if has_parent_col:
+                select_cols.append("parent_conversation_id")
+            if has_depth_col:
+                select_cols.append("nesting_depth")
+            if has_agent_col:
+                select_cols.append("agent_name")
+
+            cur.execute(
+                f"SELECT {', '.join(select_cols)} FROM conversation_summaries "
+                "WHERE conversation_id IS NOT NULL AND conversation_id != '' "
+                "ORDER BY last_modified_time DESC;"
+            )
+            for row in cur.fetchall():
+                cid = str(row["conversation_id"]).strip()
+                if not cid:
+                    continue
+                parent_id = str(row["parent_conversation_id"] or "").strip() if has_parent_col else ""
+                try:
+                    depth = int(row["nesting_depth"] or 0) if has_depth_col else 0
+                except (TypeError, ValueError):
+                    depth = 0
+                agent_name = str(row["agent_name"] or "").strip() if has_agent_col else ""
+                info = {
+                    "id": cid,
+                    "title": row["title"] or f"Conversation {cid[:8]}",
+                    "last_modified": row["last_modified_time"],
+                    "workspace_uris": row["workspace_uris"],
+                    "parent_conversation_id": parent_id,
+                    "nesting_depth": depth,
+                    "agent_name": agent_name,
+                    "is_subagent": bool(parent_id or depth > 0),
+                }
+                ordered_rows.append(info)
+                by_id[cid] = info
+                if parent_id:
+                    parents_map[cid] = parent_id
+
+            cur.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='conversation_parents';"
+            )
+            if cur.fetchone():
+                for prow in cur.execute("SELECT conversation_id, parent_id FROM conversation_parents;").fetchall():
+                    c_id = str(prow[0] or "").strip()
+                    p_id = str(prow[1] or "").strip()
+                    if c_id and p_id:
+                        parents_map.setdefault(c_id, p_id)
+                        if c_id in by_id and not by_id[c_id]["parent_conversation_id"]:
+                            by_id[c_id]["parent_conversation_id"] = p_id
+                            by_id[c_id]["is_subagent"] = True
+        except Exception:
+            pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+        return ordered_rows, by_id, parents_map
+
+    def resolve_root_conversation(
+        self,
+        profile_name: str,
+        conversation_id: str,
+        _summary_cache: Optional[Tuple[List[Dict[str, Any]], Dict[str, Dict[str, Any]], Dict[str, str]]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Resolves a conversation_id to its top-level (non-subagent) root conversation
+        within profile_name by walking parent_conversation_id / conversation_parents.
+        """
+        cid = str(conversation_id or "").strip()
+        pdir = self.get_profile_dir(profile_name)
+        convos_dir = pdir / ".gemini" / "antigravity-cli" / "conversations"
+
+        if _summary_cache is not None:
+            _, by_id, parents_map = _summary_cache
+        else:
+            _, by_id, parents_map = self._load_conversation_summary_rows(profile_name)
+
+        meta = by_id.get(cid)
+        is_subagent = bool(
+            (meta and meta.get("is_subagent"))
+            or (cid in parents_map)
+        )
+        agent_name = meta.get("agent_name", "") if meta else ""
+
+        if not is_subagent:
+            return {
+                "id": cid,
+                "is_subagent": False,
+                "root_db_exists": bool(cid and (convos_dir / f"{cid}.db").is_file()),
+                "root_in_summaries": cid in by_id,
+                "agent_name": agent_name,
+                "title": meta["title"] if meta else f"Conversation {cid[:8]}",
+            }
+
+        visited = set()
+        curr = cid
+        cycle_detected = False
+        while curr:
+            if curr in visited:
+                cycle_detected = True
+                break
+            visited.add(curr)
+            curr_meta = by_id.get(curr)
+            parent_id = (
+                (curr_meta.get("parent_conversation_id") if curr_meta else "")
+                or parents_map.get(curr, "")
+            )
+            if parent_id:
+                curr = parent_id
+            else:
+                break
+
+        if cycle_detected or not curr or curr == cid:
+            return {
+                "id": "",
+                "is_subagent": True,
+                "root_db_exists": False,
+                "root_in_summaries": False,
+                "agent_name": agent_name,
+                "title": "",
+            }
+
+        root_meta = by_id.get(curr)
+        if root_meta and root_meta.get("is_subagent"):
+            return {
+                "id": "",
+                "is_subagent": True,
+                "root_db_exists": False,
+                "root_in_summaries": False,
+                "agent_name": agent_name,
+                "title": "",
+            }
+
+        root_db_exists = (convos_dir / f"{curr}.db").is_file()
+        root_in_summaries = curr in by_id
+        return {
+            "id": curr,
+            "is_subagent": True,
+            "root_db_exists": root_db_exists,
+            "root_in_summaries": root_in_summaries,
+            "agent_name": agent_name,
+            "title": root_meta["title"] if root_meta else f"Conversation {curr[:8]}",
+        }
+
+    def get_most_recent_conversation(
+        self,
+        profile_name: str,
+        workspace_path: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Retrieves the most recently active top-level (non-subagent) conversation in the profile.
+        If the most recently modified entry is a subagent conversation, resolves it up to its
+        root parent conversation so relay never resumes inside a read-only subagent.
+        """
         pdir = self.get_profile_dir(profile_name)
         cli_dir = pdir / ".gemini" / "antigravity-cli"
-        summaries_db = cli_dir / "conversation_summaries.db"
         convos_dir = cli_dir / "conversations"
 
-        # 1. Try querying conversation_summaries.db
-        if summaries_db.is_file():
-            try:
-                conn = sqlite3.connect(f"file:{summaries_db.resolve()}?mode=ro", uri=True, timeout=5.0)
-                conn.row_factory = sqlite3.Row
-                cur = conn.cursor()
-                cur.execute(
-                    "SELECT conversation_id, title, last_modified_time, workspace_uris FROM conversation_summaries "
-                    "WHERE conversation_id IS NOT NULL AND conversation_id != '' "
-                    "ORDER BY last_modified_time DESC LIMIT 1;"
-                )
-                row = cur.fetchone()
-                conn.close()
-                if row:
-                    return {
-                        "id": row["conversation_id"],
-                        "title": row["title"] or f"Conversation {row['conversation_id'][:8]}",
-                        "last_modified": row["last_modified_time"],
-                        "workspace_uris": row["workspace_uris"],
-                    }
-            except Exception:
-                pass
+        summary_cache = self._load_conversation_summary_rows(profile_name)
+        ordered_rows, by_id, _ = summary_cache
+        has_any_convo_db = convos_dir.is_dir() and any(convos_dir.glob("*.db"))
 
-        # 2. Fallback: check conversations directory
+        # 1. Resolve from conversation_summaries.db in recency order
+        if ordered_rows:
+            candidates: List[Dict[str, Any]] = []
+            seen_roots = set()
+            for row in ordered_rows:
+                if row["is_subagent"]:
+                    resolved = self.resolve_root_conversation(
+                        profile_name, row["id"], _summary_cache=summary_cache
+                    )
+                    root_id = resolved["id"]
+                    if not root_id:
+                        continue
+                    if has_any_convo_db:
+                        if not resolved["root_db_exists"]:
+                            continue
+                    elif not resolved["root_in_summaries"]:
+                        continue
+                    if root_id in seen_roots:
+                        continue
+                    seen_roots.add(root_id)
+                    root_meta = by_id.get(root_id)
+                    root_last_mod = str(root_meta.get("last_modified") or "") if root_meta else ""
+                    row_last_mod = str(row.get("last_modified") or "")
+                    candidates.append({
+                        "id": root_id,
+                        "title": root_meta["title"] if root_meta else f"Conversation {root_id[:8]}",
+                        "last_modified": max(root_last_mod, row_last_mod),
+                        "workspace_uris": root_meta["workspace_uris"] if root_meta else row.get("workspace_uris", ""),
+                    })
+                else:
+                    cid = row["id"]
+                    if has_any_convo_db and not (convos_dir / f"{cid}.db").is_file():
+                        continue
+                    if cid in seen_roots:
+                        continue
+                    seen_roots.add(cid)
+                    candidates.append({
+                        "id": cid,
+                        "title": row["title"],
+                        "last_modified": row["last_modified"],
+                        "workspace_uris": row["workspace_uris"],
+                    })
+
+            if candidates:
+                if workspace_path:
+                    for cand in candidates:
+                        if self._workspace_uris_match(cand.get("workspace_uris"), workspace_path):
+                            return cand
+                return candidates[0]
+
+        # 2. Fallback: check conversations directory (skipping orphaned subagents)
         if convos_dir.is_dir():
             db_files = sorted(convos_dir.glob("*.db"), key=lambda f: f.stat().st_mtime, reverse=True)
-            if db_files:
-                target_file = db_files[0]
+            for target_file in db_files:
                 cid = target_file.stem
+                resolved = self.resolve_root_conversation(
+                    profile_name, cid, _summary_cache=summary_cache
+                )
+                if resolved["is_subagent"]:
+                    if not (resolved["root_db_exists"] and resolved["id"]):
+                        continue
+                    root_id = resolved["id"]
+                    root_file = convos_dir / f"{root_id}.db"
+                    root_meta = by_id.get(root_id)
+                    mtime_ts = max(target_file.stat().st_mtime, root_file.stat().st_mtime)
+                    mtime_str = datetime.fromtimestamp(mtime_ts).strftime("%Y-%m-%d %H:%M:%S")
+                    return {
+                        "id": root_id,
+                        "title": root_meta["title"] if root_meta else f"Conversation {root_id[:8]}",
+                        "last_modified": mtime_str,
+                        "workspace_uris": root_meta["workspace_uris"] if root_meta else "",
+                    }
                 mtime_str = datetime.fromtimestamp(target_file.stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S")
                 return {
                     "id": cid,
@@ -1038,6 +1299,38 @@ class ProfileManager:
 
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", str(conversation_id)):
             raise ValueError("Invalid conversation_id.")
+
+        # Ensure we never relay a subagent conversation directly: resolve to its root conversation.
+        resolved_from_subagent: Optional[str] = None
+        resolved = self.resolve_root_conversation(src_profile["name"], str(conversation_id))
+        if resolved["is_subagent"]:
+            root_id = resolved["id"]
+            if root_id and resolved["root_db_exists"]:
+                if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", str(root_id)):
+                    raise ValueError("Invalid resolved root conversation_id.")
+                resolved_from_subagent = str(conversation_id)
+                conversation_id = root_id
+                convo_title = resolved.get("title") or f"Conversation {conversation_id[:8]}"
+                logger.info(
+                    "Resolved subagent conversation %s (%s) to root conversation %s in profile %s",
+                    resolved_from_subagent,
+                    resolved.get("agent_name") or "subagent",
+                    conversation_id,
+                    src_profile["name"],
+                )
+            elif root_id:
+                raise ValueError(
+                    f"Conversation '{conversation_id}' is a subagent conversation "
+                    f"(parent: '{root_id}'), and its parent conversation was not found in "
+                    f"profile '{src_profile['name']}'. Relay root conversation '{root_id}' "
+                    f"from its original profile instead."
+                )
+            else:
+                raise ValueError(
+                    f"Conversation '{conversation_id}' is a subagent conversation and cannot "
+                    f"be relayed directly without a root parent conversation."
+                )
+
         src_convo_db = src_cli / "conversations" / f"{conversation_id}.db"
         if not src_convo_db.is_file():
             raise FileNotFoundError(f"Conversation database not found: {src_convo_db}")
@@ -1121,7 +1414,7 @@ class ProfileManager:
         except Exception as e:
             logger.warning("Failed to save last_relay.json: %s", e)
 
-        return {
+        result_payload: Dict[str, Any] = {
             "success": True,
             "conversation_id": conversation_id,
             "title": convo_title,
@@ -1132,6 +1425,9 @@ class ProfileManager:
             "resume_command": f"agy --conversation {conversation_id}",
             "shortcut_command": f"agy-{dst_profile['id']} --conversation {conversation_id}",
         }
+        if resolved_from_subagent:
+            result_payload["resolved_from_subagent"] = resolved_from_subagent
+        return result_payload
 
     def get_last_relay_info(self, conversation_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """Returns the most recent relay event info, optionally filtered by conversation_id."""

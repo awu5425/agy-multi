@@ -362,12 +362,263 @@ def test_session_runner_run_loop_spawn(tmp_path, monkeypatch):
         def wait(self):
             return 0
 
+    monkeypatch.setattr("agy_multi.runner.resolve_herdr_context", lambda: (None, None))
+    monkeypatch.setattr("agy_multi.runner.set_terminal_pane_title", lambda t: None)
     monkeypatch.setattr("subprocess.Popen", DummyProc)
     monkeypatch.setattr(runner, "_watchdog_loop", lambda p: None)
 
     ret = runner._run_loop(p, ["--test-arg"])
     assert ret == 0
     assert any("--test-arg" in cmd for cmd in spawned_cmds)
+
+
+def _create_convo_db(convos_dir: Path, cid: str) -> Path:
+    convos_dir.mkdir(parents=True, exist_ok=True)
+    db_path = convos_dir / f"{cid}.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, content TEXT);")
+    conn.execute("INSERT INTO steps VALUES (1, ?);", (f"step for {cid}",))
+    conn.commit()
+    conn.close()
+    return db_path
+
+
+def _init_summaries_db(cli_dir: Path, rows: list) -> Path:
+    db_path = cli_dir / "conversation_summaries.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        """
+        CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL DEFAULT "",
+            last_modified_time TEXT NOT NULL,
+            workspace_uris TEXT NOT NULL DEFAULT "",
+            agent_name TEXT NOT NULL DEFAULT "",
+            parent_conversation_id TEXT NOT NULL DEFAULT "",
+            nesting_depth INTEGER NOT NULL DEFAULT 0
+        );
+        """
+    )
+    conn.executemany(
+        "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?);",
+        rows,
+    )
+    conn.commit()
+    conn.close()
+    return db_path
+
+
+def test_subagent_conversation_resolves_to_root_in_recent_and_relay(tmp_path):
+    mock_home = tmp_path / "home"
+    mock_home.mkdir()
+    base_dir = tmp_path / "profiles"
+
+    mgr = ProfileManager(base_dir=base_dir, real_home=mock_home)
+    mgr.add_profile("panya", "panya@example.com", custom_id="1")
+    mgr.add_profile("awuawu", "awuawu@example.com", custom_id="2")
+
+    src_cli = mgr.get_profile_dir("panya") / ".gemini" / "antigravity-cli"
+    src_convos = src_cli / "conversations"
+    root_cid = "c78491fd-b0c0-448f-bc84-ac00a841afb9"
+    other_root_cid = "11111111-2222-3333-4444-555555555555"
+    sub1_cid = "f585a9ac-9085-421e-86e8-1c2c8099eb7b"
+    sub2_cid = "22222222-3333-4444-5555-666666666666"
+
+    for cid in (root_cid, other_root_cid, sub1_cid, sub2_cid):
+        _create_convo_db(src_convos, cid)
+
+    (src_cli / "brain" / root_cid).mkdir(parents=True, exist_ok=True)
+    (src_cli / "brain" / root_cid / "notes.md").write_text("root notes", encoding="utf-8")
+
+    # Subagent (depth 2 -> depth 1 -> root) is newer than both root_cid and other_root_cid
+    _init_summaries_db(
+        src_cli,
+        [
+            (root_cid, "代码重构与深度审查", "2026-12-08 10:12:47+00:00", '["file:///data/chewitup"]', "", "", 0),
+            (other_root_cid, "Other Project", "2026-12-08 10:13:00+00:00", '["file:///data/other"]', "", "", 0),
+            (sub1_cid, "", "2026-12-08 10:13:22+00:00", '["file:///data/chewitup"]', "research", root_cid, 1),
+            (sub2_cid, "", "2026-12-08 10:13:30+00:00", '["file:///data/chewitup"]', "research", sub1_cid, 2),
+        ],
+    )
+
+    # 1. Most recent conversation resolves nested subagent up to its active root conversation
+    recent = mgr.get_most_recent_conversation("panya")
+    assert recent is not None
+    assert recent["id"] == root_cid
+    assert recent["title"] == "代码重构与深度审查"
+
+    # 2. Workspace preference picks matching root conversation when specified
+    other_recent = mgr.get_most_recent_conversation("panya", workspace_path="/data/other")
+    assert other_recent is not None
+    assert other_recent["id"] == other_root_cid
+
+    # 3. Explicit relay of a subagent ID automatically resolves and relays the root conversation
+    res = mgr.relay_conversation("panya", "awuawu", conversation_id=sub1_cid, sync_brain=True)
+    assert res["success"] is True
+    assert res["conversation_id"] == root_cid
+    assert res["resolved_from_subagent"] == sub1_cid
+    assert res["title"] == "代码重构与深度审查"
+
+    dst_cli = mgr.get_profile_dir("awuawu") / ".gemini" / "antigravity-cli"
+    assert (dst_cli / "conversations" / f"{root_cid}.db").is_file()
+    assert not (dst_cli / "conversations" / f"{sub1_cid}.db").exists()
+    assert (dst_cli / "brain" / root_cid / "notes.md").read_text(encoding="utf-8") == "root notes"
+
+
+def test_orphaned_subagent_skipped_in_recent_and_rejected_in_relay(tmp_path):
+    mock_home = tmp_path / "home"
+    mock_home.mkdir()
+    base_dir = tmp_path / "profiles"
+
+    mgr = ProfileManager(base_dir=base_dir, real_home=mock_home)
+    mgr.add_profile("awuawu", "awuawu@example.com", custom_id="1")
+    mgr.add_profile("myway", "myway@example.com", custom_id="2")
+
+    src_cli = mgr.get_profile_dir("awuawu") / ".gemini" / "antigravity-cli"
+    src_convos = src_cli / "conversations"
+    missing_root_cid = "c78491fd-b0c0-448f-bc84-ac00a841afb9"
+    orphan_sub_cid = "f585a9ac-9085-421e-86e8-1c2c8099eb7b"
+    real_root_cid = "99999999-aaaa-bbbb-cccc-dddddddddddd"
+
+    _create_convo_db(src_convos, orphan_sub_cid)
+    _create_convo_db(src_convos, real_root_cid)
+
+    _init_summaries_db(
+        src_cli,
+        [
+            (orphan_sub_cid, "", "2026-12-08 10:19:30+00:00", '["file:///data/chewitup"]', "research", missing_root_cid, 1),
+            (real_root_cid, "Real Root", "2026-12-08 09:00:00+00:00", '["file:///data/chewitup"]', "", "", 0),
+        ],
+    )
+
+    # Orphaned subagent must be skipped in favor of the real root conversation
+    recent = mgr.get_most_recent_conversation("awuawu")
+    assert recent is not None
+    assert recent["id"] == real_root_cid
+
+    # Explicitly relaying an orphaned subagent must fail clearly instead of propagating it
+    with pytest.raises(ValueError, match=missing_root_cid):
+        mgr.relay_conversation("awuawu", "myway", conversation_id=orphan_sub_cid, sync_brain=False)
+
+
+def test_session_runner_auto_relay_resolves_subagent_to_root(tmp_path, monkeypatch):
+    mock_home = tmp_path / "home"
+    mock_home.mkdir()
+    base_dir = tmp_path / "profiles"
+
+    mgr = ProfileManager(base_dir=base_dir, real_home=mock_home)
+    p_src = mgr.add_profile("src", "src@example.com", custom_id="1")
+    p_dst = mgr.add_profile("dst", "dst@example.com", custom_id="2")
+
+    src_cli = mgr.get_profile_dir("src") / ".gemini" / "antigravity-cli"
+    root_cid = "c78491fd-b0c0-448f-bc84-ac00a841afb9"
+    sub_cid = "f585a9ac-9085-421e-86e8-1c2c8099eb7b"
+    _create_convo_db(src_cli / "conversations", root_cid)
+    _create_convo_db(src_cli / "conversations", sub_cid)
+    _init_summaries_db(
+        src_cli,
+        [
+            (root_cid, "Main Task", "2026-12-08 10:12:47+00:00", '["file:///data/chewitup"]', "", "", 0),
+            (sub_cid, "", "2026-12-08 10:13:22+00:00", '["file:///data/chewitup"]', "research", root_cid, 1),
+        ],
+    )
+
+    runner = SessionRunner(mgr, profile_identifier="1")
+    spawned_cmds = []
+
+    class DummyProc:
+        def __init__(self, cmd, **kwargs):
+            spawned_cmds.append(list(cmd))
+            self.pid = None
+
+        def poll(self):
+            return 0
+
+        def wait(self):
+            # First run triggers automatic relay to dst; second run exits cleanly
+            if len(spawned_cmds) == 1:
+                runner._relay_requested = True
+                runner._next_profile = p_dst
+                runner._external_relay_cid = sub_cid
+                return 1
+            return 0
+
+    monkeypatch.setattr("agy_multi.runner.resolve_herdr_context", lambda: (None, None))
+    monkeypatch.setattr("agy_multi.runner.set_terminal_pane_title", lambda t: None)
+    monkeypatch.setattr("subprocess.Popen", DummyProc)
+    monkeypatch.setattr(runner, "_watchdog_loop", lambda p: None)
+    monkeypatch.setattr("agy_multi.runner.get_profile_usage", lambda p, min_buffer_pct=0.0: {})
+    monkeypatch.setattr("time.sleep", lambda s: None)
+
+    ret = runner._run_loop(p_src, [])
+    assert ret == 0
+    assert len(spawned_cmds) == 2
+    resumed_cmd = spawned_cmds[1]
+    assert "--conversation" in resumed_cmd
+    cid_idx = resumed_cmd.index("--conversation") + 1
+    assert resumed_cmd[cid_idx] == root_cid
+    assert sub_cid not in resumed_cmd
+
+
+def test_usage_scan_tags_subagent_conversations(tmp_path):
+    from agy_multi.usage import scan_conversations_dir
+
+    data_dir = tmp_path / "antigravity-cli"
+    convos_dir = data_dir / "conversations"
+    convos_dir.mkdir(parents=True, exist_ok=True)
+
+    root_cid = "root-usage-1111"
+    sub_cid = "sub-usage-2222"
+
+    # Build minimal protobuf step metadata with timestamp (field 1 -> submessage field 1 = seconds)
+    # and token usage so scan_conversations_dir includes both conversations.
+    def _encode_varint(val: int) -> bytes:
+        out = bytearray()
+        while True:
+            b = val & 0x7F
+            val >>= 7
+            if val:
+                out.append(b | 0x80)
+            else:
+                out.append(b)
+                break
+        return bytes(out)
+
+    def _encode_field_bytes(field_num: int, payload: bytes) -> bytes:
+        return _encode_varint((field_num << 3) | 2) + _encode_varint(len(payload)) + payload
+
+    def _encode_field_varint(field_num: int, val: int) -> bytes:
+        return _encode_varint((field_num << 3) | 0) + _encode_varint(val)
+
+    ts_msg = _encode_field_varint(1, 1733650000)
+    usage_msg = _encode_field_varint(2, 100) + _encode_field_varint(3, 50)
+    meta_blob = _encode_field_bytes(1, ts_msg) + _encode_field_bytes(9, usage_msg)
+
+    for cid in (root_cid, sub_cid):
+        conn = sqlite3.connect(convos_dir / f"{cid}.db")
+        conn.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);")
+        conn.execute("INSERT INTO steps VALUES (1, ?);", (meta_blob,))
+        conn.commit()
+        conn.close()
+
+    _init_summaries_db(
+        data_dir,
+        [
+            (root_cid, "Root Session", "2026-12-08 10:12:47+00:00", '["file:///w"]', "", "", 0),
+            (sub_cid, "", "2026-12-08 10:13:22+00:00", '["file:///w"]', "research", root_cid, 1),
+        ],
+    )
+
+    scanned = scan_conversations_dir(data_dir, current_ts=1733650100, include_conversations=True)
+    convos_by_id = {c["id"]: c for c in scanned["conversations"]}
+    assert root_cid in convos_by_id
+    assert sub_cid in convos_by_id
+    assert convos_by_id[root_cid]["is_subagent"] is False
+    assert convos_by_id[sub_cid]["is_subagent"] is True
+    assert convos_by_id[sub_cid]["parent_conversation_id"] == root_cid
+    # Token stats must still aggregate both root and subagent conversations
+    assert scanned["stats_all"]["requests"] == 2
+
 
 
 

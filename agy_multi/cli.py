@@ -565,7 +565,7 @@ def cmd_relay(manager: ProfileManager, args: argparse.Namespace, remaining_args:
     # 2. Resolve conversation ID
     cid = getattr(args, "conversation_id", None)
     if not cid:
-        recent = manager.get_most_recent_conversation(src_profile["name"])
+        recent = manager.get_most_recent_conversation(src_profile["name"], workspace_path=os.getcwd())
         if not recent:
             print(f"{RED}Error: No conversation found in source profile '{src_profile['name']}'.{RESET}")
             print("Specify a conversation ID explicitly: agy-multi relay <conversation_id>")
@@ -600,8 +600,14 @@ def cmd_relay(manager: ProfileManager, args: argparse.Namespace, remaining_args:
         print(f"{RED}Error executing conversation relay: {e}{RESET}")
         return 1
 
+    cid = res["conversation_id"]
     print(f"\n{BOLD}{GREEN}✓ Quota Relay Handover Successful!{RESET}\n")
-    print(f"  Conversation : {BOLD}{res['conversation_id']}{RESET} ({res.get('title', convo_title)})")
+    if res.get("resolved_from_subagent"):
+        print(
+            f"  {YELLOW}Note: Resolved subagent conversation {res['resolved_from_subagent']} "
+            f"to root conversation {cid}.{RESET}"
+        )
+    print(f"  Conversation : {BOLD}{cid}{RESET} ({res.get('title', convo_title)})")
     print(f"  Relayed From : [{src_profile['id']}] {src_profile['name']} ({src_profile['email']})")
     print(f"  Relayed To   : {BOLD}[{dst_profile['id']}] {dst_profile['name']}{RESET} ({dst_profile['email']})")
     print()

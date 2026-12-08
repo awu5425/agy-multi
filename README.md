@@ -106,7 +106,7 @@ agy-multi creds --save    # auto-extract official credentials from local agy bin
 2. **Runtime watchdog** — background monitor polls the official quota API; when remaining quota ≤ your reserve buffer (default 0%, recommended 5%), handover triggers.
 3. **Graceful save** — the session is gracefully interrupted, then SQLite is backed up page-by-page via the official Online Backup API. No WAL corruption, no naive file copies.
 4. **Smart target selection** — only profiles with zero active PIDs are eligible; an account busy in another terminal is never picked.
-5. **Seamless relaunch** — conversation DB, metadata and Brain artifacts transfer over; the new session starts in the exact same terminal window.
+5. **Seamless relaunch** — conversation DB, metadata and Brain artifacts transfer over; if a subagent (such as a read-only `research` subagent) was the most recently active entry, relay automatically walks `parent_conversation_id` back to the top-level root conversation so the resumed session never lands inside a restricted subagent.
 6. **Safe exit** — while waiting out a cooldown, the supervisor exits cleanly (code 0) if the session was taken over elsewhere. No split-brain.
 
 > Every relay takes an exclusive cross-platform file lock (`relay.lock` via `msvcrt.locking` on Windows and `fcntl.flock` on POSIX), so even simultaneous triggers can't race each other.

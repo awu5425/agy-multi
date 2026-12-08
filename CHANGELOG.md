@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **自动/手动接力防止误切入只读子代理会话 (Root Conversation Resolution on Relay)**:
+  - 修复配额耗尽触发自动接力或手动执行 `agy-multi relay` 时，因最近修改的记录为子代理（如只读 `research` subagent）而被错误接力进子代理会话、导致缺少文件写入工具的问题。
+  - `ProfileManager.resolve_root_conversation()` 与 `get_most_recent_conversation()` 自动沿 `parent_conversation_id` / `conversation_parents` 向上回溯至顶层主会话（支持多层嵌套与环检测，跳过孤儿子代理，并支持按当前 `workspace_path` 优先匹配）。
+  - `ProfileManager.relay_conversation()` 收到子代理 ID 时自动解析并迁移其根主会话；遇到缺失父会话的孤儿子代理时拒绝继续传播并给出明确错误提示。
+  - `SessionRunner` 在中断与轮询前读取子进程打开的会话 DB（Linux `/proc/<pid>/fd`）并回溯根会话，确保接续参数始终传入主会话 ID；CLI `cmd_relay` 与 Web 看板快捷接力同步适配，同时保留子代理的真实 Token 统计。
+  - 新增 4 组自动化回归测试覆盖多层子代理回溯、workspace 匹配、孤儿子代理防护、自动接力参数校验与用量扫描子代理标记。
+
 ## [1.6.2] - 2026-11-07
 
 ### Fixed
