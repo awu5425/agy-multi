@@ -1068,6 +1068,70 @@ def resolve_herdr_context(
     return herdr_pane_id, herdr_tab_id
 
 
+def detect_project_name(
+    cwd: Optional[Path] = None,
+    real_home: Optional[Path] = None,
+) -> str:
+    """Returns the current project directory basename for terminal titles, or '' for root/home."""
+    try:
+        current = Path(cwd).resolve() if cwd is not None else Path.cwd().resolve()
+    except Exception:
+        try:
+            current = Path(cwd) if cwd is not None else Path(os.getcwd())
+        except Exception:
+            return ""
+
+    name = current.name.strip()
+    if not name:
+        return ""
+
+    home_candidates = set()
+    for candidate in (real_home, Path.home()):
+        if candidate:
+            try:
+                home_candidates.add(Path(candidate).resolve())
+            except Exception:
+                home_candidates.add(Path(candidate))
+    if current in home_candidates:
+        return ""
+    return name
+
+
+def format_terminal_title(
+    profile_name: Optional[str] = None,
+    profile_id: Any = None,
+    *,
+    suffix: str = "",
+    project_name: Optional[str] = None,
+    cwd: Optional[Path] = None,
+    real_home: Optional[Path] = None,
+) -> str:
+    """
+    Formats terminal pane/tab titles as '<project> · agy: <profile> [P<id>]<suffix>'
+    so desktop and mobile terminal views always show both project and agent/profile.
+    """
+    p_name = str(profile_name or "").strip()
+    p_id = str(profile_id).strip() if profile_id is not None and str(profile_id).strip() else ""
+    if p_name:
+        agent_part = f"agy: {p_name} [P{p_id}]" if p_id else f"agy: {p_name}"
+    else:
+        agent_part = "agy:"
+
+    clean_suffix = str(suffix or "")
+    if clean_suffix and not clean_suffix.startswith(" "):
+        clean_suffix = f" {clean_suffix}"
+    agent_full = f"{agent_part}{clean_suffix}".strip()
+
+    proj = (
+        str(project_name).strip()
+        if project_name is not None
+        else detect_project_name(cwd=cwd, real_home=real_home)
+    )
+    if proj:
+        return f"{proj} · {agent_full}"
+    return agent_full
+
+
 def set_terminal_pane_title(title: str) -> None:
     """Sets terminal pane / window title across multiple multiplexers and standard terminals.
 

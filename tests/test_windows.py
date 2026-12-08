@@ -343,8 +343,20 @@ def test_cmd_tab(tmp_path, monkeypatch):
     assert "main" in orca_calls[0]["title"]
 
 
-def test_set_terminal_pane_title():
-    """Verifies set_terminal_pane_title executes safely on Windows."""
+def test_set_terminal_pane_title(monkeypatch):
+    """Verifies set_terminal_pane_title executes safely without mutating host multiplexers."""
+    for env_key in (
+        "HERDR_PANE_ID",
+        "HERDR_TAB_ID",
+        "HC_TERMINAL_ID",
+        "TMUX",
+        "TMUX_PANE",
+        "RMUX",
+        "ORCA_TERMINAL_HANDLE",
+        "ORCA_TAB_ID",
+        "TERM_PROGRAM",
+    ):
+        monkeypatch.delenv(env_key, raising=False)
     set_terminal_pane_title("agy: test-title")
 
 

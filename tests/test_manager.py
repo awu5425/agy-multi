@@ -533,10 +533,12 @@ def test_dispatch_relay_to_multiplexer_herdr(tmp_path, monkeypatch):
     assert "agy-2 --conversation test-cid-12345678-abcd" in res["command"]
     assert "dst_acc" in res["title"]
 
+    from agy_multi.utils import format_terminal_title
+    expected_title = format_terminal_title("dst_acc", "2", suffix=f"• {cid[:8]}", real_home=tmp_path)
     assert ["herdr", "pane", "send-keys", "wC:p2", "C-c"] in commands_run
     assert ["herdr", "pane", "send-text", "wC:p2", f"agy-2 --conversation {cid}"] in commands_run
     assert ["herdr", "pane", "send-keys", "wC:p2", "enter"] in commands_run
-    assert ["herdr", "pane", "rename", "wC:p2", f"agy: dst_acc [P2] • {cid[:8]}"] in commands_run
+    assert ["herdr", "pane", "rename", "wC:p2", expected_title] in commands_run
 
 
 def test_dispatch_relay_to_multiplexer_herdr_via_hc_terminal_id(tmp_path, monkeypatch):
@@ -595,7 +597,8 @@ def test_dispatch_relay_to_multiplexer_herdr_via_hc_terminal_id(tmp_path, monkey
     assert res is not None
     assert res["multiplexer"] == "herdr"
     assert res["pane_id"] == "wE:p1"
-    expected_title = f"agy: dst_acc [P2] • {cid[:8]}"
+    from agy_multi.utils import format_terminal_title
+    expected_title = format_terminal_title("dst_acc", "2", suffix=f"• {cid[:8]}", real_home=tmp_path)
     assert ["herdr", "pane", "rename", "wE:p1", expected_title] in commands_run
     assert ["herdr", "tab", "rename", "wE:t1", expected_title] in commands_run
 
@@ -637,9 +640,11 @@ def test_dispatch_relay_to_multiplexer_tmux(tmp_path, monkeypatch):
     assert res["pane_id"] == "%1"
     assert f"agy-multi run 2 --conversation {cid}" in res["command"]
 
+    from agy_multi.utils import format_terminal_title
+    expected_title = format_terminal_title("dst_acc", "2", suffix=f"• {cid[:8]}", real_home=tmp_path)
     assert ["tmux", "send-keys", "-t", "%1", "C-c"] in commands_run
     assert ["tmux", "send-keys", "-t", "%1", f"agy-multi run 2 --conversation {cid}", "Enter"] in commands_run
-    assert ["tmux", "select-pane", "-t", "%1", "-T", f"agy: dst_acc [P2] • {cid[:8]}"] in commands_run
+    assert ["tmux", "select-pane", "-t", "%1", "-T", expected_title] in commands_run
 
 
 def test_login_profile_interactive(tmp_path, monkeypatch):

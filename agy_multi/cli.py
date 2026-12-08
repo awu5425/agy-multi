@@ -18,7 +18,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from .manager import ProfileManager
 from .utils import (
     BOLD, GREEN, YELLOW, RED, CYAN, RESET,
-    load_env_config, detect_real_home, set_terminal_pane_title,
+    load_env_config, detect_real_home, format_terminal_title, set_terminal_pane_title,
     launch_windows_terminal, is_orca_terminal, launch_orca_terminal,
     is_process_alive, interrupt_process
 )
@@ -620,7 +620,14 @@ def cmd_relay(manager: ProfileManager, args: argparse.Namespace, remaining_args:
         return 0
 
     print(f"🚀 {BOLD}Resuming conversation with Profile {dst_profile['id']} ({dst_profile['name']})...{RESET}\n")
-    set_terminal_pane_title(f"agy: {dst_profile['name']} [P{dst_profile['id']}] • {cid[:8]}")
+    set_terminal_pane_title(
+        format_terminal_title(
+            dst_profile["name"],
+            dst_profile["id"],
+            suffix=f"• {cid[:8]}",
+            real_home=manager.real_home,
+        )
+    )
     cmd_args = ["--conversation", cid] + remaining_args
     return manager.run_profile(dst_profile["name"], cmd_args, exec_replace=True)
 
@@ -640,7 +647,9 @@ def cmd_run(manager: ProfileManager, args: argparse.Namespace, remaining_args: L
             print(f"Please run first: {BOLD}{CYAN}agy-multi login {profile['id']}{RESET}")
             return 1
 
-        set_terminal_pane_title(f"agy: {profile['name']} [P{profile['id']}]")
+        set_terminal_pane_title(
+            format_terminal_title(profile["name"], profile["id"], real_home=manager.real_home)
+        )
 
     # If --direct is specified, bypass supervisor and execvpe directly
     if getattr(args, "direct", False) or "--direct" in remaining_args:
@@ -658,7 +667,14 @@ def cmd_run(manager: ProfileManager, args: argparse.Namespace, remaining_args: L
                     cid = a.split("=", 1)[1]
                     break
             title_suffix = f" • {cid[:8]}" if cid else ""
-            set_terminal_pane_title(f"agy: {target_obj['name']} [P{target_obj['id']}]{title_suffix}")
+            set_terminal_pane_title(
+                format_terminal_title(
+                    target_obj["name"],
+                    target_obj["id"],
+                    suffix=title_suffix,
+                    real_home=manager.real_home,
+                )
+            )
         return manager.run_profile(target_name, clean_args, exec_replace=True)
 
     # Otherwise run with SessionRunner (includes quota buffer watchdog and auto-relay)
@@ -889,7 +905,12 @@ def cmd_use(manager: ProfileManager, args: argparse.Namespace) -> int:
     if not auth_status.get("is_valid"):
         status_tag = " [unauth]"
 
-    new_title = f"agy: {profile['name']} [P{profile['id']}]{status_tag}"
+    new_title = format_terminal_title(
+        profile["name"],
+        profile["id"],
+        suffix=status_tag,
+        real_home=manager.real_home,
+    )
     set_terminal_pane_title(new_title)
 
     env_label = ""
@@ -916,12 +937,28 @@ def cmd_login(manager: ProfileManager, args: argparse.Namespace) -> int:
         print(f"{RED}Error: Profile '{args.identifier}' not found.{RESET}")
         return 1
 
-    set_terminal_pane_title(f"agy: {profile['name']} [P{profile['id']}] (authenticating)")
+    set_terminal_pane_title(
+        format_terminal_title(
+            profile["name"],
+            profile["id"],
+            suffix="(authenticating)",
+            real_home=manager.real_home,
+        )
+    )
     success = manager.login_profile(args.identifier)
     if success:
-        set_terminal_pane_title(f"agy: {profile['name']} [P{profile['id']}]")
+        set_terminal_pane_title(
+            format_terminal_title(profile["name"], profile["id"], real_home=manager.real_home)
+        )
     else:
-        set_terminal_pane_title(f"agy: {profile['name']} [P{profile['id']}] [unauth]")
+        set_terminal_pane_title(
+            format_terminal_title(
+                profile["name"],
+                profile["id"],
+                suffix="[unauth]",
+                real_home=manager.real_home,
+            )
+        )
     return 0 if success else 1
 
 
@@ -1203,7 +1240,16 @@ def cmd_wt(manager: ProfileManager, args: argparse.Namespace) -> int:
     if target_p:
         cmd_args.append(target_p["name"])
 
-    title = f"agy: {target_p['name']} [P{target_p['id']}]" if target_p else "agy-multi"
+    title = (
+        format_terminal_title(
+            target_p["name"],
+            target_p["id"],
+            cwd=target_cwd,
+            real_home=manager.real_home,
+        )
+        if target_p
+        else "agy-multi"
+    )
 
     mode_str = f"new tab [{target_cwd.name}]" if is_tab else f"{'vertical' if split_dir == 'v' else 'horizontal'} split pane"
 

@@ -29,6 +29,7 @@ from .utils import (
     get_profile_active_pids,
     detect_real_home,
     find_process_running_conversation,
+    format_terminal_title,
     set_terminal_pane_title,
     file_lock,
     is_process_alive,
@@ -747,7 +748,9 @@ class ProfileManager:
         pdir = self.get_profile_dir(p["name"])
         self._ensure_profile_links(pdir)
 
-        set_terminal_pane_title(f"agy: {p['name']} [P{p['id']}] (authenticating)")
+        set_terminal_pane_title(
+            format_terminal_title(p["name"], p["id"], suffix="(authenticating)", real_home=self.real_home)
+        )
 
         token_file = self.get_token_path(p["name"])
         candidate_tokens = [
@@ -762,7 +765,9 @@ class ProfileManager:
             ans = input(f"Do you want to re-authenticate with {p['email']}? [y/N]: ").strip().lower()
             if ans != "y":
                 print("Login cancelled.")
-                set_terminal_pane_title(f"agy: {p['name']} [P{p['id']}]")
+                set_terminal_pane_title(
+                    format_terminal_title(p["name"], p["id"], real_home=self.real_home)
+                )
                 return False
             # Remove all candidate token files to force fresh OAuth prompt
             for f in candidate_tokens:
@@ -796,11 +801,15 @@ class ProfileManager:
             print(f"Logged-in Email: {BOLD}{logged_email}{RESET}")
             if logged_email and p["email"] and logged_email.lower() != p["email"].lower():
                 print(f"{YELLOW}Note: Logged-in email ({logged_email}) differs from registered target ({p['email']}).{RESET}")
-            set_terminal_pane_title(f"agy: {p['name']} [P{p['id']}]")
+            set_terminal_pane_title(
+                format_terminal_title(p["name"], p["id"], real_home=self.real_home)
+            )
             return True
         else:
             print(f"\n{RED}✗ Authentication was not completed or failed.{RESET}")
-            set_terminal_pane_title(f"agy: {p['name']} [P{p['id']}] [unauth]")
+            set_terminal_pane_title(
+                format_terminal_title(p["name"], p["id"], suffix="[unauth]", real_home=self.real_home)
+            )
             return False
 
     @staticmethod
@@ -1727,8 +1736,15 @@ class ProfileManager:
         else:
             cmd_str = f"agy-multi run {target_id or target_name} --conversation {conversation_id}"
 
-        pane_title = f"agy: {target_name} [P{target_id}] • {conversation_id[:8]}"
         candidate_paths = self.get_conversation_workspace_paths(conversation_id)
+        pane_cwd = Path(candidate_paths[0]) if candidate_paths else None
+        pane_title = format_terminal_title(
+            target_name,
+            target_id,
+            suffix=f"• {conversation_id[:8]}",
+            cwd=pane_cwd,
+            real_home=self.real_home,
+        )
 
         # 1. Scan for any running OS process or active supervisor associated with this conversation
         running_proc = find_process_running_conversation(conversation_id)

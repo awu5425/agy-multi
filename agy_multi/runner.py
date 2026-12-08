@@ -20,6 +20,7 @@ from .usage import bucket_is_depleted, get_profile_usage
 from .utils import (
     find_process_running_conversation,
     resolve_herdr_context,
+    format_terminal_title,
     set_terminal_pane_title,
     build_profile_env,
     restore_terminal,
@@ -298,8 +299,14 @@ class SessionRunner:
             self.manager.unregister_active_supervisor(os.getpid())
             p_name = curr_profile.get("name", "") if curr_profile else ""
             p_id = curr_profile.get("id", "") if curr_profile else ""
-            p_tag = f" {p_name} [P{p_id}]" if p_name else ""
-            set_terminal_pane_title(f"agy:{p_tag} [idle]")
+            set_terminal_pane_title(
+                format_terminal_title(
+                    p_name,
+                    p_id,
+                    suffix="[idle]",
+                    real_home=self.manager.real_home if self.manager else None,
+                )
+            )
             if old_sigusr1 is not None and hasattr(signal, "SIGUSR1"):
                 try:
                     signal.signal(signal.SIGUSR1, old_sigusr1)
@@ -383,7 +390,14 @@ class SessionRunner:
                     }
                 )
                 title_suffix = f" • {cid[:8]}" if cid else ""
-                set_terminal_pane_title(f"agy: {curr_profile['name']} [P{curr_profile['id']}]{title_suffix}")
+                set_terminal_pane_title(
+                    format_terminal_title(
+                        curr_profile["name"],
+                        curr_profile["id"],
+                        suffix=title_suffix,
+                        real_home=self.manager.real_home if self.manager else None,
+                    )
+                )
 
                 print(f"{CYAN}==================================================================={RESET}")
                 print(f"{BOLD}🚀 正在启动 Antigravity 会话 [账号: {curr_profile['name']} (ID: {curr_profile['id']})]{RESET}")

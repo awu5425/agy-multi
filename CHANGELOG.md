@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **终端与移动端会话标题统一为「项目名 · 智能体账号」格式 (`format_terminal_title`)**:
+  - 统一 `SessionRunner`、`cmd_run`、`cmd_relay`、`cmd_use`、`cmd_login`、`cmd_wt` 及多路复用器接力调度中的标题格式为 `<project> · agy: <profile> [P<id>]`（处于 `$HOME` 或根目录时自动省略项目前缀），确保桌面端与手机端（Herdr / `hc`）都能同时直观看到项目名与当前 `agy` 账号。
+  - 修复 `tests/test_windows.py::test_set_terminal_pane_title` 未隔离 `HC_TERMINAL_ID` / `HERDR_*` 等环境变量导致本地跑测污染当前窗格标题的问题。
+
 ### Fixed
 - **自动/手动接力防止误切入只读子代理会话 (Root Conversation Resolution on Relay)**:
   - 修复配额耗尽触发自动接力或手动执行 `agy-multi relay` 时，因最近修改的记录为子代理（如只读 `research` subagent）而被错误接力进子代理会话、导致缺少文件写入工具的问题。

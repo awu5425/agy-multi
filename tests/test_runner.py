@@ -11,7 +11,7 @@ import pytest
 from pathlib import Path
 from agy_multi.manager import ProfileManager
 from agy_multi.runner import SessionRunner
-from agy_multi.utils import set_terminal_pane_title, resolve_herdr_context
+from agy_multi.utils import format_terminal_title, set_terminal_pane_title, resolve_herdr_context
 
 
 
@@ -265,11 +265,15 @@ def test_cmd_use_and_login_pane_title(tmp_path, monkeypatch):
     monkeypatch.setattr("agy_multi.cli.set_terminal_pane_title", lambda t: titles_set.append(t))
     monkeypatch.setattr("agy_multi.manager.set_terminal_pane_title", lambda t: titles_set.append(t))
 
-    # Test cmd_use
+    # Test cmd_use (includes project directory name + agent profile)
+    project_dir = tmp_path / "chewitup"
+    project_dir.mkdir()
+    monkeypatch.chdir(project_dir)
+
     args = argparse.Namespace(identifier="3")
     ret = cmd_use(mgr, args)
     assert ret == 0
-    assert any("agy: test_user [P3]" in t for t in titles_set)
+    assert any("chewitup · agy: test_user [P3]" in t for t in titles_set)
 
     # Test cmd_login title flow (mock login_profile returning True)
     titles_set.clear()
@@ -277,8 +281,32 @@ def test_cmd_use_and_login_pane_title(tmp_path, monkeypatch):
     args_login = argparse.Namespace(identifier="test_user")
     ret_login = cmd_login(mgr, args_login)
     assert ret_login == 0
-    assert "agy: test_user [P3] (authenticating)" in titles_set
-    assert "agy: test_user [P3]" in titles_set
+    assert "chewitup · agy: test_user [P3] (authenticating)" in titles_set
+    assert "chewitup · agy: test_user [P3]" in titles_set
+
+
+def test_format_terminal_title_includes_project_and_omits_home(tmp_path):
+    fake_home = tmp_path / "home"
+    proj = fake_home / "workspace" / "chewitup"
+    proj.mkdir(parents=True)
+
+    assert (
+        format_terminal_title("myway", "2", cwd=proj, real_home=fake_home)
+        == "chewitup · agy: myway [P2]"
+    )
+    assert (
+        format_terminal_title("myway", "2", suffix="• c78491fd", cwd=proj, real_home=fake_home)
+        == "chewitup · agy: myway [P2] • c78491fd"
+    )
+    assert (
+        format_terminal_title("myway", "2", suffix="[idle]", cwd=proj, real_home=fake_home)
+        == "chewitup · agy: myway [P2] [idle]"
+    )
+    # Directly in home directory -> omits home username prefix
+    assert (
+        format_terminal_title("myway", "2", cwd=fake_home, real_home=fake_home)
+        == "agy: myway [P2]"
+    )
 
 
 def test_supervisor_registry_and_ipc_dispatch(tmp_path, monkeypatch):
