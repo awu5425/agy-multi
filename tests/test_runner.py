@@ -756,6 +756,326 @@ def test_remove_profile_and_cmd_remove(tmp_path, monkeypatch):
     assert (base_dir / "rm_acc5").is_dir()
 
 
+def test_cross_project_relay_isolation_chewitup_vs_agy_multi(tmp_path, monkeypatch):
+    """
+    Regression test reproducing cross-project session hijacking:
+    Source profile 'martin' has a newer historical conversation from 'agy-multi' (5c217a9f)
+    AND a live/paused supervisor running inside '/data/chewitup' (09542dad + subagent).
+    Switching accounts must strictly bind to '09542dad' (/data/chewitup) and must NEVER
+    hijack the '/data/chewitup' supervisor or Herdr pane with '5c217a9f' (agy-multi).
+    """
+    import subprocess
+
+    mock_home = tmp_path / "home"
+    mock_home.mkdir()
+    base_dir = tmp_path / "profiles"
+    chewitup_dir = tmp_path / "chewitup"
+    agy_multi_dir = tmp_path / "agy-multi"
+    fresh_dir = tmp_path / "fresh-proj"
+    for d in (chewitup_dir, agy_multi_dir, fresh_dir):
+        d.mkdir()
+
+    mgr = ProfileManager(base_dir=base_dir, real_home=mock_home)
+    mgr.add_profile("martin", "martin@example.com", custom_id="3")
+    mgr.add_profile("myway", "myway@example.com", custom_id="2")
+
+    src_cli = mgr.get_profile_dir("martin") / ".gemini" / "antigravity-cli"
+    src_convos = src_cli / "conversations"
+    chew_root_cid = "09542dad-b34a-4fff-a7dd-c86c3b4d1018"
+    chew_sub_cid = "fcd3dd6c-b25a-4fee-9619-fe63c9776aa9"
+    other_proj_cid = "5c217a9f-1ac1-481b-90d0-b40c6b5ef514"
+
+    for cid in (chew_root_cid, chew_sub_cid, other_proj_cid):
+        _create_convo_db(src_convos, cid)
+
+    # Note: other_proj_cid (agy-multi) has a NEWER last_modified_time than chew_sub_cid & chew_root_cid!
+    _init_summaries_db(
+        src_cli,
+        [
+            (other_proj_cid, "Audit And 427 Issues", "2026-12-08 15:26:32+00:00", json.dumps([f"file://{agy_multi_dir}"]), "", "", 0),
+            (chew_sub_cid, "", "2026-12-08 15:26:26+00:00", json.dumps([f"file://{chewitup_dir}"]), "self", chew_root_cid, 1),
+            (chew_root_cid, "Continue Previous Discussion", "2026-12-08 15:24:09+00:00", json.dumps([f"file://{chewitup_dir}"]), "", "", 0),
+        ],
+    )
+
+    # 1. Workspace-scoped recent lookup picks chewitup (even from subdirectory) and NEVER leaks agy-multi into fresh_dir
+    sub_dir = chewitup_dir / "backend"
+    sub_dir.mkdir()
+    recent_chew = mgr.get_most_recent_conversation("martin", workspace_path=str(sub_dir))
+    assert recent_chew is not None
+    assert recent_chew["id"] == chew_root_cid
+
+    recent_fresh = mgr.get_most_recent_conversation("martin", workspace_path=str(fresh_dir))
+    assert recent_fresh is None
+
+    # 2. Active supervisor in chewitup_dir (even with empty initial conversation_id) binds strictly to chew_root_cid
+    fake_sup_pid = 884422
+    monkeypatch.setattr("agy_multi.manager.is_process_alive", lambda pid: pid == fake_sup_pid)
+    monkeypatch.setattr("agy_multi.manager.get_profile_active_pids", lambda pdir: [fake_sup_pid] if "martin" in str(pdir) else [])
+
+    mgr.register_active_supervisor(
+        pid=fake_sup_pid,
+        profile_name="martin",
+        profile_id="3",
+        conversation_id="",
+        pane_info={"herdr_pane_id": "wJ:p1"},
+        cwd=str(chewitup_dir),
+    )
+
+    sessions = mgr.get_active_profile_sessions("martin")
+    assert len(sessions) == 1
+    assert sessions[0]["conversation_id"] == chew_root_cid
+    assert sessions[0]["project"] == "chewitup"
+    assert sessions[0]["pane_id"] == "wJ:p1"
+
+    # 3. relay_conversation without explicit cid picks the live chewitup session, NOT agy-multi's 5c217a9f
+    relayed = mgr.relay_conversation("martin", "myway", sync_brain=False)
+    assert relayed["conversation_id"] == chew_root_cid
+
+    # 4. find_active_supervisor REFUSES to hijack chewitup's supervisor for agy-multi's conversation
+    assert mgr.find_active_supervisor(profile_identifier="martin", conversation_id=other_proj_cid) is None
+    matched_chew = mgr.find_active_supervisor(profile_identifier="martin", conversation_id=chew_root_cid)
+    assert matched_chew is not None
+    assert matched_chew["pid"] == fake_sup_pid
+
+    # 5. Multiplexer fallback REFUSES to inject agy-multi's conversation into chewitup's Herdr pane
+    panes_json = json.dumps({
+        "result": {
+            "panes": [
+                {
+                    "pane_id": "wJ:p1",
+                    "tab_id": "wJ:t1",
+                    "cwd": str(chewitup_dir),
+                    "foreground_cwd": str(chewitup_dir),
+                    "label": "chewitup · agy: martin [P3]",
+                    "terminal_title": "chewitup · agy: martin [P3]",
+                    "focused": True,
+                }
+            ]
+        }
+    })
+    sent_cmds = []
+
+    def mock_mux_run(cmd, *args, **kwargs):
+        sent_cmds.append(cmd)
+        if cmd[:3] == ["herdr", "pane", "list"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=panes_json, stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr("agy_multi.manager.find_process_running_conversation", lambda cid, **kw: None)
+    monkeypatch.setattr("agy_multi.manager.find_orca_binary", lambda: None)
+    monkeypatch.setattr("shutil.which", lambda b: f"/usr/bin/{b}" if b == "herdr" else None)
+    monkeypatch.setattr("subprocess.run", mock_mux_run)
+
+    mux_hijack = mgr.dispatch_relay_to_multiplexer("martin", "myway", other_proj_cid)
+    assert mux_hijack is None
+    assert not any("send-text" in c for c in sent_cmds)
 
 
+def test_session_runner_live_child_cid_overrides_stale_cli_arg(tmp_path, monkeypatch):
+    """
+    If SessionRunner was launched with --conversation <old_cid> and the user switched to <new_cid>
+    inside the TUI (via /new or /resume), auto-relay must relay <new_cid> (live child FD), not <old_cid>.
+    """
+    mock_home = tmp_path / "home"
+    mock_home.mkdir()
+    base_dir = tmp_path / "profiles"
 
+    mgr = ProfileManager(base_dir=base_dir, real_home=mock_home)
+    p_src = mgr.add_profile("src", "src@example.com", custom_id="1")
+    p_dst = mgr.add_profile("dst", "dst@example.com", custom_id="2")
+
+    src_cli = mgr.get_profile_dir("src") / ".gemini" / "antigravity-cli"
+    old_cid = "5c217a9f-1ac1-481b-90d0-b40c6b5ef514"
+    new_cid = "9ed9f8b1-b177-4912-b28a-d09a06f6e7e9"
+    _create_convo_db(src_cli / "conversations", old_cid)
+    _create_convo_db(src_cli / "conversations", new_cid)
+    _init_summaries_db(
+        src_cli,
+        [
+            (old_cid, "Old Project Session", "2026-12-08 15:26:32+00:00", '["file:///work/agy-multi"]', "", "", 0),
+            (new_cid, "Current Active Session", "2026-12-09 01:38:08+00:00", '["file:///data/chewitup"]', "", "", 0),
+        ],
+    )
+
+    runner = SessionRunner(mgr, profile_identifier="1", extra_args=["--conversation", old_cid])
+    spawned_cmds = []
+
+    class DummyProc:
+        def __init__(self, cmd, **kwargs):
+            spawned_cmds.append(list(cmd))
+            self.pid = 777111
+
+        def poll(self):
+            return 0
+
+        def wait(self):
+            if len(spawned_cmds) == 1:
+                runner._last_child_cid = new_cid
+                runner._relay_requested = True
+                runner._next_profile = p_dst
+                return 1
+            return 0
+
+    monkeypatch.setattr("agy_multi.runner.resolve_herdr_context", lambda: (None, None))
+    monkeypatch.setattr("agy_multi.runner.set_terminal_pane_title", lambda t: None)
+    monkeypatch.setattr("subprocess.Popen", DummyProc)
+    monkeypatch.setattr(runner, "_watchdog_loop", lambda p: None)
+    monkeypatch.setattr("agy_multi.runner.get_profile_usage", lambda p, min_buffer_pct=0.0: {})
+    monkeypatch.setattr("time.sleep", lambda s: None)
+
+    ret = runner._run_loop(p_src, ["--conversation", old_cid])
+    assert ret == 0
+    assert len(spawned_cmds) == 2
+    resumed_cmd = spawned_cmds[1]
+    cid_idx = resumed_cmd.index("--conversation") + 1
+    assert resumed_cmd[cid_idx] == new_cid
+    assert old_cid not in resumed_cmd
+
+
+def test_cli_relay_and_ambiguous_multi_project_guard(tmp_path, monkeypatch):
+    """
+    1. Running `agy-multi relay --no-exec` inside /data/chewitup picks the profile & conversation
+       belonging to /data/chewitup even when another profile (panya) is actively running in /work/agy-multi.
+    2. If one profile is running TWO distinct conversations concurrently in two projects,
+       calling relay_conversation() without conversation_id or workspace_path refuses to guess.
+    """
+    import argparse
+    from agy_multi.cli import cmd_relay
+
+    mock_home = tmp_path / "home"
+    mock_home.mkdir()
+    base_dir = tmp_path / "profiles"
+    chew_dir = tmp_path / "chewitup"
+    agy_dir = tmp_path / "agy-multi"
+    chew_dir.mkdir()
+    agy_dir.mkdir()
+
+    mgr = ProfileManager(base_dir=base_dir, real_home=mock_home)
+    mgr.add_profile("panya", "panya@example.com", custom_id="1")
+    mgr.add_profile("myway", "myway@example.com", custom_id="2")
+    mgr.add_profile("martin", "martin@example.com", custom_id="3")
+
+    for name in ("panya", "myway", "martin"):
+        tok = mgr.get_token_path(name)
+        tok.parent.mkdir(parents=True, exist_ok=True)
+        tok.write_text(json.dumps({
+            "token": {"access_token": "tok", "refresh_token": "ref", "expiry": "2099-01-01T00:00:00Z"}
+        }), encoding="utf-8")
+
+    panya_cli = mgr.get_profile_dir("panya") / ".gemini" / "antigravity-cli"
+    martin_cli = mgr.get_profile_dir("martin") / ".gemini" / "antigravity-cli"
+    agy_cid = "5c217a9f-1ac1-481b-90d0-b40c6b5ef514"
+    chew_cid = "09542dad-b34a-4fff-a7dd-c86c3b4d1018"
+    _create_convo_db(panya_cli / "conversations", agy_cid)
+    _create_convo_db(martin_cli / "conversations", agy_cid)
+    _create_convo_db(martin_cli / "conversations", chew_cid)
+
+    _init_summaries_db(
+        panya_cli,
+        [(agy_cid, "AGY Multi Session", "2026-12-08 16:00:00+00:00", json.dumps([f"file://{agy_dir}"]), "", "", 0)],
+    )
+    _init_summaries_db(
+        martin_cli,
+        [
+            (agy_cid, "Old AGY Session", "2026-12-08 15:26:32+00:00", json.dumps([f"file://{agy_dir}"]), "", "", 0),
+            (chew_cid, "Chewitup Session", "2026-12-08 15:24:09+00:00", json.dumps([f"file://{chew_dir}"]), "", "", 0),
+        ],
+    )
+
+    # Simulate panya active in agy_dir while martin's process in chew_dir already exited on 5H quota
+    panya_sup_pid = 910001
+    monkeypatch.setattr("agy_multi.manager.is_process_alive", lambda pid: pid in (panya_sup_pid, 920001, 920002))
+    monkeypatch.setattr(
+        "agy_multi.manager.get_profile_active_pids",
+        lambda pdir: [panya_sup_pid] if pdir.name == "panya" else [],
+    )
+    monkeypatch.delenv("AGY_PROFILE_NAME", raising=False)
+    monkeypatch.delenv("HERDR_PANE_ID", raising=False)
+    monkeypatch.delenv("HC_TERMINAL_ID", raising=False)
+    monkeypatch.delenv("TMUX_PANE", raising=False)
+    monkeypatch.delenv("ORCA_TERMINAL_HANDLE", raising=False)
+
+    mgr.register_active_supervisor(
+        pid=panya_sup_pid,
+        profile_name="panya",
+        profile_id="1",
+        conversation_id=agy_cid,
+        pane_info={"herdr_pane_id": "wE:p1"},
+        cwd=str(agy_dir),
+    )
+
+    monkeypatch.chdir(chew_dir)
+    args = argparse.Namespace(
+        list_candidates=False,
+        from_profile=None,
+        to_profile="myway",
+        conversation_id=None,
+        no_exec=True,
+        min_buffer=0.0,
+    )
+    rc = cmd_relay(mgr, args, [])
+    assert rc == 0
+    last = mgr.get_last_relay_info()
+    assert last["from_profile"] == "martin"
+    assert last["to_profile"] == "myway"
+    assert last["conversation_id"] == chew_cid
+
+    # Now register TWO concurrent active sessions under martin (chew_dir + agy_dir)
+    mgr.register_active_supervisor(
+        pid=920001,
+        profile_name="martin",
+        profile_id="3",
+        conversation_id=chew_cid,
+        pane_info={"herdr_pane_id": "wJ:p1"},
+        cwd=str(chew_dir),
+    )
+    mgr.register_active_supervisor(
+        pid=920002,
+        profile_name="martin",
+        profile_id="3",
+        conversation_id=agy_cid,
+        pane_info={"herdr_pane_id": "wE:p2"},
+        cwd=str(agy_dir),
+    )
+    monkeypatch.setattr(
+        "agy_multi.manager.get_profile_active_pids",
+        lambda pdir: [920001, 920002] if pdir.name == "martin" else [],
+    )
+
+    with pytest.raises(ValueError, match="multiple active conversations"):
+        mgr.relay_conversation("martin", "myway", sync_brain=False)
+
+
+def test_inspect_agy_process_conversations_prioritizes_presence_lock(tmp_path, monkeypatch):
+    """
+    Antigravity CLI closes /conversations/<cid>.db between turns or after 5H 429 pauses,
+    while keeping /presence/<cid>.lock open for the entire TUI session lifetime.
+    inspect_agy_process_conversations must detect /presence/<cid>.lock and prioritize it.
+    """
+    from agy_multi.utils import inspect_agy_process_conversations
+
+    fake_proc = tmp_path / "proc" / "424242" / "fd"
+    fake_proc.mkdir(parents=True)
+    presence_lock = tmp_path / "presence" / "09542dad-b34a-4fff-a7dd-c86c3b4d1018.lock"
+    presence_lock.parent.mkdir(parents=True)
+    presence_lock.touch()
+
+    sub_db = tmp_path / "conversations" / "fcd3dd6c-b25a-4fee-9619-fe63c9776aa9.db"
+    sub_db.parent.mkdir(parents=True)
+    sub_db.touch()
+
+    (fake_proc / "10").symlink_to(sub_db)
+    (fake_proc / "17").symlink_to(presence_lock)
+
+    orig_path = Path
+
+    def mock_path(arg):
+        if str(arg) == "/proc/424242/fd":
+            return fake_proc
+        return orig_path(arg)
+
+    monkeypatch.setattr("agy_multi.utils.Path", mock_path)
+    cids = inspect_agy_process_conversations(424242)
+    assert cids[0] == "09542dad-b34a-4fff-a7dd-c86c3b4d1018"
+    assert "fcd3dd6c-b25a-4fee-9619-fe63c9776aa9" in cids

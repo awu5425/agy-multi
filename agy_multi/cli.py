@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from .manager import ProfileManager
 from .utils import (
     BOLD, GREEN, YELLOW, RED, CYAN, RESET,
+    extract_cid_from_args,
     load_env_config, detect_real_home, format_terminal_title, set_terminal_pane_title,
     launch_windows_terminal, is_orca_terminal, launch_orca_terminal,
     is_process_alive, interrupt_process
@@ -467,13 +468,18 @@ def cmd_relay(manager: ProfileManager, args: argparse.Namespace, remaining_args:
     if min_buffer is None:
         min_buffer = float(manager.get_config().get("min_buffer_pct", 0.0))
 
+    try:
+        curr_cwd = os.getcwd()
+    except Exception:
+        curr_cwd = None
+
     # Case 1: List candidates
     if getattr(args, "list_candidates", False):
         src_profile = None
         if getattr(args, "from_profile", None):
             src_profile = manager.find_profile(args.from_profile)
         else:
-            src_profile = manager.get_active_or_recent_profile()
+            src_profile = manager.get_active_or_recent_profile(workspace_path=curr_cwd)
 
         best_cand = manager.find_best_relay_candidate(
             src_profile["name"] if src_profile else None,
@@ -554,7 +560,7 @@ def cmd_relay(manager: ProfileManager, args: argparse.Namespace, remaining_args:
         return 0
 
     # Case 2: Perform relay
-    # 1. Resolve source profile
+    # 1. Resolve source profile (scoped to current pane/workspace when --from is omitted)
     src_profile = None
     if getattr(args, "from_profile", None):
         src_profile = manager.find_profile(args.from_profile)
@@ -562,21 +568,36 @@ def cmd_relay(manager: ProfileManager, args: argparse.Namespace, remaining_args:
             print(f"{RED}Error: Source profile '{args.from_profile}' not found.{RESET}")
             return 1
     else:
-        src_profile = manager.get_active_or_recent_profile()
+        src_profile = manager.get_active_or_recent_profile(workspace_path=curr_cwd)
         if not src_profile:
             print(f"{RED}Error: No active or configured profile found.{RESET}")
             return 1
 
-    # 2. Resolve conversation ID
+    # 2. Resolve conversation ID (preferring live session in current workspace, never crossing into other projects)
     cid = getattr(args, "conversation_id", None)
+    convo_title = ""
     if not cid:
-        recent = manager.get_most_recent_conversation(src_profile["name"], workspace_path=os.getcwd())
-        if not recent:
-            print(f"{RED}Error: No conversation found in source profile '{src_profile['name']}'.{RESET}")
-            print("Specify a conversation ID explicitly: agy-multi relay <conversation_id>")
-            return 1
-        cid = recent["id"]
-        convo_title = recent.get("title", f"Conversation {cid[:8]}")
+        if curr_cwd:
+            for s in manager.get_active_profile_sessions(src_profile["name"]):
+                if (
+                    s.get("conversation_id")
+                    and s.get("cwd")
+                    and manager._workspace_uris_match(
+                        [s["cwd"]], curr_cwd, allow_subdir=True, real_home=manager.real_home
+                    )
+                ):
+                    cid = s["conversation_id"]
+                    convo_title = s.get("title") or f"Conversation {cid[:8]}"
+                    break
+        if not cid:
+            recent = manager.get_most_recent_conversation(src_profile["name"], workspace_path=curr_cwd)
+            if not recent:
+                ws_hint = f" for workspace '{curr_cwd}'" if curr_cwd else ""
+                print(f"{RED}Error: No conversation found in source profile '{src_profile['name']}'{ws_hint}.{RESET}")
+                print("Specify a conversation ID explicitly: agy-multi relay <conversation_id>")
+                return 1
+            cid = recent["id"]
+            convo_title = recent.get("title", f"Conversation {cid[:8]}")
     else:
         convo_title = f"Conversation {cid[:8]}"
 
@@ -663,14 +684,7 @@ def cmd_run(manager: ProfileManager, args: argparse.Namespace, remaining_args: L
         target_name = profile["name"] if profile else (fallback_p["name"] if fallback_p else "")
         target_obj = manager.find_profile(target_name)
         if target_obj:
-            cid = None
-            for i, a in enumerate(clean_args):
-                if a in ("--conversation", "-c") and i + 1 < len(clean_args):
-                    cid = clean_args[i + 1]
-                    break
-                if a.startswith("--conversation="):
-                    cid = a.split("=", 1)[1]
-                    break
+            cid = extract_cid_from_args(clean_args)
             title_suffix = f" • {cid[:8]}" if cid else ""
             set_terminal_pane_title(
                 format_terminal_title(

@@ -880,13 +880,81 @@ def get_profile_active_pids(profile_dir: Path) -> List[int]:
     return pids
 
 
+def extract_cid_from_args(args: List[str]) -> Optional[str]:
+    """Extracts --conversation <cid> or -c <cid> from CLI args if present."""
+    for i, arg in enumerate(args):
+        if arg in ("--conversation", "-c") and i + 1 < len(args):
+            return args[i + 1]
+        if arg.startswith("--conversation="):
+            return arg.split("=", 1)[1]
+    return None
+
+
+def inspect_agy_process_conversations(pid: int) -> List[str]:
+    """
+    Inspects open /presence/<cid>.lock and /conversations/<cid>.db* file descriptors
+    of a running process (Linux /proc) and returns unique conversation IDs.
+    Prioritizes /presence/<cid>.lock (kept open across idle TUI prompts and 429 pauses
+    even after SQLite .db handles close between turns), then most recent DB/WAL activity.
+    """
+    if not pid or pid <= 0:
+        return []
+    fd_dir = Path(f"/proc/{pid}/fd")
+    if not fd_dir.is_dir():
+        return []
+
+    presence_cids: set = set()
+    best_mtime_by_cid: Dict[str, float] = {}
+    order_by_cid: Dict[str, int] = {}
+    try:
+        for idx, fd in enumerate(fd_dir.iterdir()):
+            try:
+                target = os.readlink(fd)
+            except OSError:
+                continue
+            cid = ""
+            is_presence = False
+            if "/presence/" in target:
+                name = os.path.basename(target)
+                if name.endswith(".lock"):
+                    cid = name[:-5]
+                    is_presence = True
+            elif "/conversations/" in target:
+                name = os.path.basename(target)
+                if name.endswith(".db"):
+                    cid = name[:-3]
+                elif name.endswith(".db-wal") or name.endswith(".db-shm"):
+                    cid = name[:-7]
+            if not cid:
+                continue
+            if is_presence:
+                presence_cids.add(cid)
+            mtime = 0.0
+            try:
+                mtime = os.stat(target).st_mtime
+            except OSError:
+                pass
+            if cid not in order_by_cid:
+                order_by_cid[cid] = idx
+            if mtime >= best_mtime_by_cid.get(cid, -1.0):
+                best_mtime_by_cid[cid] = mtime
+    except OSError:
+        return []
+
+    return sorted(
+        best_mtime_by_cid.keys(),
+        key=lambda c: (0 if c in presence_cids else 1, -best_mtime_by_cid[c], order_by_cid[c]),
+    )
+
+
 def find_process_running_conversation(
     conversation_id: str,
     exclude_pids: Optional[List[int]] = None
 ) -> Optional[Dict[str, Any]]:
     """
     Checks if a given conversation_id is actively open or running in another agy process.
-    Scans /proc/<pid>/cmdline and /proc/<pid>/fd for open conversation databases or presence locks.
+    Scans /proc/<pid>/fd for open presence locks or conversation databases, falling back to cmdline
+    only when no other conversation presence lock or database is currently open in that process.
     """
     if not conversation_id:
         return None
@@ -899,6 +967,7 @@ def find_process_running_conversation(
         return None
 
     cid_str = str(conversation_id).strip()
+    target_presence_name = f"/presence/{cid_str}.lock"
     target_db_name = f"/{cid_str}.db"
     target_brain_name = f"/brain/{cid_str}"
 
@@ -918,39 +987,54 @@ def find_process_running_conversation(
             if not (exe_target.endswith("/agy") or "antigravity" in exe_target):
                 continue
 
-            # 1. Check open file descriptors (most reliable)
+            # 1. Check open file descriptors (ground truth; overrides stale --conversation cmdline after TUI /new)
+            has_other_open_convo_db = False
             fd_dir = entry / "fd"
             if fd_dir.is_dir():
                 try:
                     for fd in fd_dir.iterdir():
                         try:
                             target = os.readlink(fd)
-                            if target_db_name in target or target_brain_name in target:
+                            if (
+                                target_presence_name in target
+                                or target_db_name in target
+                                or target_brain_name in target
+                            ):
                                 return {
                                     "pid": pid,
-                                    "reason": "open_db",
+                                    "reason": "presence_lock" if target_presence_name in target else "open_db",
                                     "matched_path": target
                                 }
+                            if ("/presence/" in target and target.endswith(".lock")) or (
+                                "/conversations/" in target
+                                and (
+                                    target.endswith(".db")
+                                    or target.endswith(".db-wal")
+                                    or target.endswith(".db-shm")
+                                )
+                            ):
+                                has_other_open_convo_db = True
                         except OSError:
                             continue
                 except (PermissionError, FileNotFoundError):
                     pass
 
-            # 2. Check cmdline
-            cmdline_path = entry / "cmdline"
-            if cmdline_path.is_file():
-                try:
-                    with open(cmdline_path, "rb") as f:
-                        cmd_bytes = f.read()
-                    cmd_str = cmd_bytes.decode("utf-8", errors="ignore")
-                    if cid_str in cmd_str:
-                        return {
-                            "pid": pid,
-                            "reason": "cmdline",
-                            "cmdline": cmd_str.replace("\x00", " ").strip()
-                        }
-                except Exception:
-                    pass
+            # 2. Check cmdline only if process hasn't moved on to a different open conversation DB
+            if not has_other_open_convo_db:
+                cmdline_path = entry / "cmdline"
+                if cmdline_path.is_file():
+                    try:
+                        with open(cmdline_path, "rb") as f:
+                            cmd_bytes = f.read()
+                        cmd_str = cmd_bytes.decode("utf-8", errors="ignore")
+                        if cid_str in cmd_str:
+                            return {
+                                "pid": pid,
+                                "reason": "cmdline",
+                                "cmdline": cmd_str.replace("\x00", " ").strip()
+                            }
+                    except Exception:
+                        pass
 
         except (PermissionError, FileNotFoundError, ProcessLookupError):
             continue

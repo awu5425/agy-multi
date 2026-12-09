@@ -19,6 +19,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - 修复 `tests/test_windows.py::test_set_terminal_pane_title` 未隔离 `HC_TERMINAL_ID` / `HERDR_*` 等环境变量导致本地跑测污染当前窗格标题的问题。
 
 ### Fixed
+- **修复多项目并发与 5H 耗尽停顿时的跨项目误切会话缺陷 (Strict Workspace & Live Presence-Lock Session Binding on Relay)**:
+  - **识别 `presence/<cid>.lock` 会话持久锁 (`inspect_agy_process_conversations`)**：修复 `agy` 在轮次结束或 5H 耗尽停在 TUI 提示符时关闭 `conversations/<cid>.db` 导致仅扫 `.db` FD 漏检当前活跃会话的问题；优先读取生命周期常驻的 `/presence/<cid>.lock` 并实时同步更新 `active_supervisors.json`（含 `conversation_id`、`cwd`、`child_pid`）。
+  - **修复 `SessionRunner` 会话优先级反转**：切号接力时优先采用子进程实时打开的会话（`_last_child_cid`），其次才回退启动参数 `--conversation`，避免用户在 TUI 内执行 `/new` 或 `/resume` 后再次触发接力时被切回旧项目会话；挂起等待（Pause & Wait）期间亦每 250ms 响应外部看板切号指令。
+  - **禁止跨工作区劫持守护进程与终端分屏**：`get_most_recent_conversation(workspace_path=...)` 严格拒绝回退到其他项目 `workspace_uris` 的历史会话；`get_conversation_workspace_paths()` 不再混入看板服务自身的 `os.getcwd()`；`find_active_supervisor()` 与 `dispatch_relay_to_multiplexer()` 严格校验会话工作区与分屏 `cwd`，杜绝将 A 项目会话注入 B 项目终端分屏。
+  - **看板与 CLI 绑定实时活跃会话并支持同账号多项目选择**：新增 `ProfileManager.get_active_profile_sessions()`，Web 看板点击「算力接力」优先绑定该账号正在运行的真实项目会话（多项目并发时在弹窗内展示 `[项目 · 分屏]` 下拉选择器），CLI `agy-multi relay` 默认按当前分屏/工作目录匹配源账号与会话。
 - **自动/手动接力防止误切入只读子代理会话 (Root Conversation Resolution on Relay)**:
   - 修复配额耗尽触发自动接力或手动执行 `agy-multi relay` 时，因最近修改的记录为子代理（如只读 `research` subagent）而被错误接力进子代理会话、导致缺少文件写入工具的问题。
   - `ProfileManager.resolve_root_conversation()` 与 `get_most_recent_conversation()` 自动沿 `parent_conversation_id` / `conversation_parents` 向上回溯至顶层主会话（支持多层嵌套与环检测，跳过孤儿子代理，并支持按当前 `workspace_path` 优先匹配）。

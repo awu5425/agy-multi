@@ -106,7 +106,7 @@ agy-multi creds --save    # auto-extract official credentials from local agy bin
 2. **Runtime watchdog** — background monitor polls the official quota API; when remaining quota ≤ your reserve buffer (default 0%, recommended 5%), handover triggers.
 3. **Graceful save** — the session is gracefully interrupted, then SQLite is backed up page-by-page via the official Online Backup API. No WAL corruption, no naive file copies.
 4. **Smart target selection** — only profiles with zero active PIDs are eligible; an account busy in another terminal is never picked.
-5. **Seamless relaunch** — conversation DB, metadata and Brain artifacts transfer over; if a subagent (such as a read-only `research` subagent) was the most recently active entry, relay automatically walks `parent_conversation_id` back to the top-level root conversation so the resumed session never lands inside a restricted subagent.
+5. **Seamless relaunch & workspace isolation** — conversation DB, metadata and Brain artifacts transfer over; live active sessions are bound via `/presence/<cid>.lock` and workspace paths so switching accounts never crosses into another project's conversation or hijacks another project's terminal pane. If a subagent (such as a read-only `research` subagent) was the most recently active entry, relay automatically walks `parent_conversation_id` back to the top-level root conversation.
 6. **Safe exit** — while waiting out a cooldown, the supervisor exits cleanly (code 0) if the session was taken over elsewhere. No split-brain.
 
 > Every relay takes an exclusive cross-platform file lock (`relay.lock` via `msvcrt.locking` on Windows and `fcntl.flock` on POSIX), so even simultaneous triggers can't race each other.
@@ -126,7 +126,7 @@ agy-multi serve --host 0.0.0.0 --port 8989 --token YOUR_SECURE_TOKEN  # LAN / ne
 - **Low quota warning indicator** — accounts with weekly quota < 20% display a noticeable yellow warning badge (`LOW_WEEKLY`), providing early warning while remaining eligible for relay fallback.
 - **Token analytics** — trend curves with Total / By Model / Read·Write·Cache / Thinking·Output views, linear↔log scale, GitHub-style daily calendar with hover breakdowns (Prompt / Thinking / Output / By Host / requests).
 - **Multi-host usage aggregation (active pull)** — aggregate token usage from other machines (Windows / macOS / Linux running Antigravity Desktop, IDE, or CLI) over LAN, Tailscale, WireGuard, or SSH tunnels into one unified dashboard with per-host tabs and hover breakdowns.
-- **One-click relay** — hit 🚀 Relay on any session card to move it immediately.
+- **One-click relay** — hit 🚀 Relay on any active account card to move its live project session immediately (with a built-in `[project · pane]` session selector when an account runs multiple projects concurrently).
 - **Settings modal** — reserve-buffer slider (0–50%, 0.5% steps), auto-takeover toggle, instant persistence.
 - **Relay lifecycle diagram** — full-screen flowchart of the 5-phase handover.
 - **Terminal fallback** — `agy-multi usage`, plus `--csv`, `--html`, `--json` static exports.

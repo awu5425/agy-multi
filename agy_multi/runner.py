@@ -18,6 +18,8 @@ from typing import Dict, Any, Optional, List
 from .manager import ProfileManager
 from .usage import bucket_is_depleted, get_profile_usage
 from .utils import (
+    extract_cid_from_args,
+    inspect_agy_process_conversations,
     find_process_running_conversation,
     resolve_herdr_context,
     format_terminal_title,
@@ -61,11 +63,52 @@ class SessionRunner:
         self._external_relay_cid: Optional[str] = None
         self._last_child_cid: Optional[str] = None
         self._curr_profile_name: Optional[str] = None
+        try:
+            self._cwd = os.getcwd()
+        except Exception:
+            self._cwd = ""
+        self._pane_info: Dict[str, Any] = {}
+
+    def _sync_supervisor_registration(
+        self,
+        curr_profile: Optional[Dict[str, Any]],
+        cid: Optional[str],
+        *,
+        update_title: bool = True,
+    ) -> None:
+        """Persists live supervisor state (conversation_id, cwd, child_pid, pane_info) and pane title."""
+        if not self.manager or not curr_profile:
+            return
+        child_pid = None
+        proc = self.child_proc
+        if proc is not None:
+            poll_fn = getattr(proc, "poll", None)
+            if not callable(poll_fn) or poll_fn() is None:
+                child_pid = getattr(proc, "pid", None)
+        self.manager.register_active_supervisor(
+            pid=os.getpid(),
+            profile_name=curr_profile["name"],
+            profile_id=curr_profile["id"],
+            conversation_id=cid,
+            pane_info=self._pane_info,
+            cwd=self._cwd,
+            child_pid=child_pid,
+        )
+        if update_title:
+            title_suffix = f" • {cid[:8]}" if cid else ""
+            set_terminal_pane_title(
+                format_terminal_title(
+                    curr_profile["name"],
+                    curr_profile["id"],
+                    suffix=title_suffix,
+                    real_home=self.manager.real_home,
+                )
+            )
 
     def _detect_child_conversation_id(self, profile_name: Optional[str]) -> Optional[str]:
         """
         Inspects open conversation DB fds of child_proc (Linux /proc) and resolves to
-        the top-level (non-subagent) root conversation ID.
+        the top-level (non-subagent) root conversation ID, preferring the current workspace.
         """
         proc = self.child_proc
         pid = getattr(proc, "pid", None)
@@ -75,45 +118,33 @@ class SessionRunner:
         if callable(poll_fn) and poll_fn() is not None:
             return None
 
-        fd_dir = Path(f"/proc/{pid}/fd")
-        if not fd_dir.is_dir():
-            return None
-
-        open_cids: List[str] = []
-        seen = set()
-        try:
-            for fd in fd_dir.iterdir():
-                try:
-                    target = os.readlink(fd)
-                except OSError:
-                    continue
-                if "/conversations/" not in target:
-                    continue
-                name = os.path.basename(target)
-                if name.endswith(".db"):
-                    cid = name[:-3]
-                elif name.endswith(".db-wal") or name.endswith(".db-shm"):
-                    cid = name[:-7]
-                else:
-                    continue
-                if cid and cid not in seen:
-                    seen.add(cid)
-                    open_cids.append(cid)
-        except OSError:
-            return None
-
+        open_cids = inspect_agy_process_conversations(pid)
         if not open_cids:
             return None
 
+        summary_cache = self.manager._load_conversation_summary_rows(profile_name)
+        _, by_id, _ = summary_cache
         resolved_roots: List[str] = []
+        seen_roots = set()
         for cid in open_cids:
-            info = self.manager.resolve_root_conversation(profile_name, cid)
-            if not info["is_subagent"]:
-                return cid
-            if info["root_db_exists"] and info["id"]:
-                resolved_roots.append(info["id"])
+            info = self.manager.resolve_root_conversation(
+                profile_name, cid, _summary_cache=summary_cache
+            )
+            root_id = cid if not info["is_subagent"] else (
+                info["id"] if (info["root_db_exists"] and info["id"]) else ""
+            )
+            if root_id and root_id not in seen_roots:
+                seen_roots.add(root_id)
+                resolved_roots.append(root_id)
 
-        return resolved_roots[0] if resolved_roots else None
+        if not resolved_roots:
+            return None
+        if len(resolved_roots) > 1 and self._cwd:
+            for rid in resolved_roots:
+                meta = by_id.get(rid)
+                if meta and self.manager._workspace_uris_match(meta.get("workspace_uris"), self._cwd):
+                    return rid
+        return resolved_roots[0]
 
     def _interrupt_child(self) -> None:
         """Cross-platform gentle interrupt or termination of child_proc."""
@@ -185,19 +216,16 @@ class SessionRunner:
 
     def _extract_conversation_id(self, args: List[str]) -> Optional[str]:
         """Extracts --conversation <cid> or -c <cid> from args if present."""
-        for i, arg in enumerate(args):
-            if arg in ("--conversation", "-c") and i + 1 < len(args):
-                return args[i + 1]
-            if arg.startswith("--conversation="):
-                return arg.split("=", 1)[1]
-        return None
+        return extract_cid_from_args(args)
 
     def _watchdog_loop(self, curr_profile: Dict[str, Any]):
         """Background loop monitoring 5H quota and intervening when buffer is breached."""
         burned_buffer = False
+        first_pass = True
         while not self._stop_watchdog.is_set():
-            # Slice sleep to poll Sentinel IPC files with high responsiveness (sub-250ms)
-            steps = max(1, int(self.poll_interval / 0.25))
+            # Fast initial FD detection (~0.5s after launch), then poll_interval slices
+            wait_secs = min(0.5, self.poll_interval) if first_pass else self.poll_interval
+            steps = max(1, int(wait_secs / 0.25))
             interrupted_by_sentinel = False
             for _ in range(steps):
                 if self._stop_watchdog.is_set():
@@ -214,8 +242,14 @@ class SessionRunner:
                 break
 
             detected = self._detect_child_conversation_id(curr_profile["name"])
-            if detected:
+            if detected and detected != self._last_child_cid:
                 self._last_child_cid = detected
+                self._sync_supervisor_registration(curr_profile, detected)
+
+            if first_pass:
+                first_pass = False
+                if self.poll_interval > 0.5:
+                    continue
 
             # Poll official quota
             try:
@@ -375,29 +409,15 @@ class SessionRunner:
                 # Register active supervisor & set terminal pane title
                 cid = getattr(self, "_external_relay_cid", None) or self._extract_conversation_id(current_args)
                 herdr_pane_id, herdr_tab_id = resolve_herdr_context()
-                self.manager.register_active_supervisor(
-                    pid=os.getpid(),
-                    profile_name=curr_profile["name"],
-                    profile_id=curr_profile["id"],
-                    conversation_id=cid,
-                    pane_info={
-                        "herdr_pane_id": herdr_pane_id,
-                        "herdr_tab_id": herdr_tab_id,
-                        "hc_terminal_id": os.environ.get("HC_TERMINAL_ID"),
-                        "tmux_pane": os.environ.get("TMUX_PANE"),
-                        "orca_terminal_handle": os.environ.get("ORCA_TERMINAL_HANDLE"),
-                        "orca_tab_id": os.environ.get("ORCA_TAB_ID"),
-                    }
-                )
-                title_suffix = f" • {cid[:8]}" if cid else ""
-                set_terminal_pane_title(
-                    format_terminal_title(
-                        curr_profile["name"],
-                        curr_profile["id"],
-                        suffix=title_suffix,
-                        real_home=self.manager.real_home if self.manager else None,
-                    )
-                )
+                self._pane_info = {
+                    "herdr_pane_id": herdr_pane_id,
+                    "herdr_tab_id": herdr_tab_id,
+                    "hc_terminal_id": os.environ.get("HC_TERMINAL_ID"),
+                    "tmux_pane": os.environ.get("TMUX_PANE"),
+                    "orca_terminal_handle": os.environ.get("ORCA_TERMINAL_HANDLE"),
+                    "orca_tab_id": os.environ.get("ORCA_TAB_ID"),
+                }
+                self._sync_supervisor_registration(curr_profile, cid, update_title=True)
 
                 print(f"{CYAN}==================================================================={RESET}")
                 print(f"{BOLD}🚀 正在启动 Antigravity 会话 [账号: {curr_profile['name']} (ID: {curr_profile['id']})]{RESET}")
@@ -411,6 +431,8 @@ class SessionRunner:
                     print(f"{RED}Error: 'agy' command not found in PATH.{RESET}")
                     restore_terminal()
                     return 1
+
+                self._sync_supervisor_registration(curr_profile, cid, update_title=False)
 
                 # Start watchdog thread
                 watchdog_thread = threading.Thread(
@@ -486,17 +508,33 @@ class SessionRunner:
 
             # Case C: Relay requested but no target available yet (Pause & Wait for idle account or reset)
             if self._relay_requested and not self._next_profile:
-                target_cid = self._extract_conversation_id(current_args) or self._last_child_cid
+                # Prefer live child FD conversation over stale initial --conversation CLI arg
+                target_cid = (
+                    getattr(self, "_external_relay_cid", None)
+                    or self._last_child_cid
+                    or self._extract_conversation_id(current_args)
+                )
                 if target_cid:
                     resolved = self.manager.resolve_root_conversation(curr_profile["name"], target_cid)
                     if resolved["is_subagent"]:
                         target_cid = resolved["id"] if (resolved["id"] and resolved["root_db_exists"]) else None
                 if not target_cid:
                     recent = self.manager.get_most_recent_conversation(
-                        curr_profile["name"], workspace_path=os.getcwd()
+                        curr_profile["name"], workspace_path=self._cwd
                     )
                     target_cid = recent["id"] if recent else None
+                self._sync_supervisor_registration(curr_profile, target_cid)
                 wait_start_ts = time.time()
+
+                def _sleep_with_sentinel(seconds: float) -> bool:
+                    remaining = float(seconds)
+                    while remaining > 0:
+                        if self._check_relay_sentinel() or self._next_profile is not None:
+                            return True
+                        step = min(0.25, remaining)
+                        time.sleep(step)
+                        remaining -= step
+                    return bool(self._check_relay_sentinel() or self._next_profile is not None)
 
                 earliest = self.manager.get_earliest_cooldown_reset()
                 if earliest:
@@ -514,10 +552,11 @@ class SessionRunner:
                     print(f"{YELLOW}==================================================================={RESET}\n", flush=True)
 
                     try:
-                        # Sleep until reset with periodic check for newly idle/available accounts
+                        # Sleep until reset with periodic check for external dispatch or newly idle accounts
                         while rem_secs > 0:
                             sleep_chunk = min(5, rem_secs)
-                            time.sleep(sleep_chunk)
+                            if _sleep_with_sentinel(sleep_chunk):
+                                break
                             rem_secs -= sleep_chunk
 
                             # 1. Check if the conversation has already been taken over elsewhere
@@ -573,7 +612,8 @@ class SessionRunner:
                     print(f"{CYAN}   (可随时按 Ctrl+C 安全退出){RESET}\n", flush=True)
                     try:
                         while True:
-                            time.sleep(5)
+                            if _sleep_with_sentinel(5):
+                                break
                             # 1. Check if the conversation has already been taken over elsewhere
                             if target_cid:
                                 running_info = find_process_running_conversation(
@@ -617,15 +657,19 @@ class SessionRunner:
                 self._relay_requested = False
 
                 if target_p["name"] != curr_profile["name"]:
-                    # Determine conversation ID to relay
+                    # Determine conversation ID to relay:
+                    # 1. Explicit external dispatch cid
+                    # 2. Live open FD cid from child_proc (overrides stale initial --conversation arg after TUI /new)
+                    # 3. Initial --conversation arg
+                    # 4. Workspace-strict most recent conversation for self._cwd
                     cid = (
                         getattr(self, "_external_relay_cid", None)
-                        or self._extract_conversation_id(current_args)
                         or self._last_child_cid
+                        or self._extract_conversation_id(current_args)
                     )
                     if not cid:
                         recent = self.manager.get_most_recent_conversation(
-                            curr_profile["name"], workspace_path=os.getcwd()
+                            curr_profile["name"], workspace_path=self._cwd
                         )
                         cid = recent["id"] if recent else None
 

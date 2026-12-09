@@ -27,7 +27,11 @@ from .utils import (
     inspect_token_file,
     evaluate_token_expiry,
     get_profile_active_pids,
+    extract_cid_from_args,
+    inspect_agy_process_conversations,
     detect_real_home,
+    detect_project_name,
+    resolve_herdr_context,
     find_process_running_conversation,
     format_terminal_title,
     set_terminal_pane_title,
@@ -860,18 +864,22 @@ class ProfileManager:
         text = str(path_or_uri or "").strip()
         if text.startswith("file://"):
             text = urllib.parse.unquote(text[7:])
+            if len(text) >= 3 and text[0] == "/" and text[2] == ":":
+                text = text[1:]
         if not text:
             return ""
         try:
-            return os.path.normpath(text)
+            norm = os.path.normpath(text)
+            if os.path.exists(norm):
+                norm = os.path.realpath(norm)
+            return os.path.normcase(norm)
         except Exception:
             return text.rstrip("/\\")
 
     @classmethod
-    def _workspace_uris_match(cls, workspace_uris_raw: Any, workspace_path: str) -> bool:
-        target = cls._normalize_workspace_path(workspace_path)
-        if not target or not workspace_uris_raw:
-            return False
+    def _parse_workspace_uris(cls, workspace_uris_raw: Any) -> List[str]:
+        if not workspace_uris_raw:
+            return []
         uris: List[str] = []
         if isinstance(workspace_uris_raw, str):
             raw_str = workspace_uris_raw.strip()
@@ -884,9 +892,44 @@ class ProfileManager:
                     uris = [raw_str]
             elif raw_str:
                 uris = [raw_str]
-        elif isinstance(workspace_uris_raw, list):
+        elif isinstance(workspace_uris_raw, (list, tuple, set)):
             uris = [str(u) for u in workspace_uris_raw if u]
-        return any(cls._normalize_workspace_path(u) == target for u in uris)
+        out: List[str] = []
+        for u in uris:
+            norm = cls._normalize_workspace_path(u)
+            if norm and norm not in out:
+                out.append(norm)
+        return out
+
+    @classmethod
+    def _workspace_uris_match(
+        cls,
+        workspace_uris_raw: Any,
+        workspace_path: str,
+        *,
+        allow_subdir: bool = True,
+        real_home: Optional[Path] = None,
+    ) -> bool:
+        target = cls._normalize_workspace_path(workspace_path)
+        if not target:
+            return False
+        uris = cls._parse_workspace_uris(workspace_uris_raw)
+        if not uris:
+            return False
+        if any(u == target for u in uris):
+            return True
+        if not allow_subdir:
+            return False
+        home_norm = cls._normalize_workspace_path(real_home) if real_home else ""
+        if os.path.dirname(target) == target or (home_norm and target == home_norm):
+            return False
+        sep = os.sep
+        for u in uris:
+            if os.path.dirname(u) == u or (home_norm and u == home_norm):
+                continue
+            if target.startswith(u.rstrip(sep) + sep) or u.startswith(target.rstrip(sep) + sep):
+                return True
+        return False
 
     def _load_conversation_summary_rows(
         self, profile_name: str
@@ -1080,10 +1123,11 @@ class ProfileManager:
         ordered_rows, by_id, _ = summary_cache
         has_any_convo_db = convos_dir.is_dir() and any(convos_dir.glob("*.db"))
 
+        candidates: List[Dict[str, Any]] = []
+        seen_roots = set()
+
         # 1. Resolve from conversation_summaries.db in recency order
         if ordered_rows:
-            candidates: List[Dict[str, Any]] = []
-            seen_roots = set()
             for row in ordered_rows:
                 if row["is_subagent"]:
                     resolved = self.resolve_root_conversation(
@@ -1097,16 +1141,20 @@ class ProfileManager:
                             continue
                     elif not resolved["root_in_summaries"]:
                         continue
-                    if root_id in seen_roots:
-                        continue
-                    seen_roots.add(root_id)
                     root_meta = by_id.get(root_id)
                     root_last_mod = str(root_meta.get("last_modified") or "") if root_meta else ""
                     row_last_mod = str(row.get("last_modified") or "")
+                    eff_mod = max(root_last_mod, row_last_mod)
+                    if root_id in seen_roots:
+                        for existing in candidates:
+                            if existing["id"] == root_id and eff_mod > str(existing.get("last_modified") or ""):
+                                existing["last_modified"] = eff_mod
+                        continue
+                    seen_roots.add(root_id)
                     candidates.append({
                         "id": root_id,
                         "title": root_meta["title"] if root_meta else f"Conversation {root_id[:8]}",
-                        "last_modified": max(root_last_mod, row_last_mod),
+                        "last_modified": eff_mod,
                         "workspace_uris": root_meta["workspace_uris"] if root_meta else row.get("workspace_uris", ""),
                     })
                 else:
@@ -1123,14 +1171,7 @@ class ProfileManager:
                         "workspace_uris": row["workspace_uris"],
                     })
 
-            if candidates:
-                if workspace_path:
-                    for cand in candidates:
-                        if self._workspace_uris_match(cand.get("workspace_uris"), workspace_path):
-                            return cand
-                return candidates[0]
-
-        # 2. Fallback: check conversations directory (skipping orphaned subagents)
+        # 2. Include any on-disk conversations/*.db not yet present in summaries (skipping orphaned subagents)
         if convos_dir.is_dir():
             db_files = sorted(convos_dir.glob("*.db"), key=lambda f: f.stat().st_mtime, reverse=True)
             for target_file in db_files:
@@ -1142,28 +1183,59 @@ class ProfileManager:
                     if not (resolved["root_db_exists"] and resolved["id"]):
                         continue
                     root_id = resolved["id"]
+                    if root_id in seen_roots:
+                        continue
+                    seen_roots.add(root_id)
                     root_file = convos_dir / f"{root_id}.db"
                     root_meta = by_id.get(root_id)
                     mtime_ts = max(target_file.stat().st_mtime, root_file.stat().st_mtime)
-                    mtime_str = datetime.fromtimestamp(mtime_ts).strftime("%Y-%m-%d %H:%M:%S")
-                    return {
+                    mtime_str = datetime.fromtimestamp(mtime_ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S+00:00")
+                    candidates.append({
                         "id": root_id,
                         "title": root_meta["title"] if root_meta else f"Conversation {root_id[:8]}",
                         "last_modified": mtime_str,
                         "workspace_uris": root_meta["workspace_uris"] if root_meta else "",
-                    }
-                mtime_str = datetime.fromtimestamp(target_file.stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S")
-                return {
-                    "id": cid,
-                    "title": f"Conversation {cid[:8]}",
-                    "last_modified": mtime_str,
-                    "workspace_uris": "",
-                }
+                    })
+                else:
+                    if cid in seen_roots:
+                        continue
+                    seen_roots.add(cid)
+                    mtime_str = datetime.fromtimestamp(target_file.stat().st_mtime, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S+00:00")
+                    candidates.append({
+                        "id": cid,
+                        "title": f"Conversation {cid[:8]}",
+                        "last_modified": mtime_str,
+                        "workspace_uris": "",
+                    })
 
-        return None
+        if not candidates:
+            return None
 
-    def get_active_or_recent_profile(self) -> Optional[Dict[str, Any]]:
-        """Finds the currently running or most recently active profile."""
+        candidates.sort(key=lambda c: str(c.get("last_modified") or ""), reverse=True)
+
+        if workspace_path:
+            # Priority 1: Exact workspace match
+            for cand in candidates:
+                if self._workspace_uris_match(
+                    cand.get("workspace_uris"), workspace_path, allow_subdir=False, real_home=self.real_home
+                ):
+                    return cand
+            # Priority 2: Subdirectory / parent project match (excluding $HOME and /)
+            for cand in candidates:
+                if self._workspace_uris_match(
+                    cand.get("workspace_uris"), workspace_path, allow_subdir=True, real_home=self.real_home
+                ):
+                    return cand
+            # Priority 3: Conversation with unrecorded workspace_uris (never return a different project's conversation!)
+            for cand in candidates:
+                if not self._parse_workspace_uris(cand.get("workspace_uris")):
+                    return cand
+            return None
+
+        return candidates[0]
+
+    def get_active_or_recent_profile(self, workspace_path: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """Finds the currently running or most recently active profile, scoped to current pane/workspace when available."""
         profiles = self.list_profiles()
         if not profiles:
             return None
@@ -1175,12 +1247,56 @@ class ProfileManager:
             if p:
                 return p
 
-        # 2. Check active PIDs
+        # 2. Match current terminal pane or workspace against active sessions first
+        curr_herdr_pane, _ = resolve_herdr_context()
+        curr_hc_term = (os.environ.get("HC_TERMINAL_ID") or "").strip()
+        curr_tmux_pane = (os.environ.get("TMUX_PANE") or "").strip()
+        curr_orca_handle = (os.environ.get("ORCA_TERMINAL_HANDLE") or "").strip()
+        has_pane_hint = bool(curr_herdr_pane or curr_hc_term or curr_tmux_pane or curr_orca_handle)
+
+        active_sessions_by_profile: List[Tuple[Dict[str, Any], List[Dict[str, Any]]]] = []
+        for p in profiles:
+            if p.get("active_pids"):
+                active_sessions_by_profile.append((p, self.get_active_profile_sessions(p["name"])))
+
+        if has_pane_hint:
+            for p, sessions in active_sessions_by_profile:
+                for s in sessions:
+                    pinfo = s.get("pane_info") or {}
+                    if (
+                        (curr_herdr_pane and pinfo.get("herdr_pane_id") == curr_herdr_pane)
+                        or (curr_hc_term and pinfo.get("hc_terminal_id") == curr_hc_term)
+                        or (curr_tmux_pane and pinfo.get("tmux_pane") == curr_tmux_pane)
+                        or (curr_orca_handle and pinfo.get("orca_terminal_handle") == curr_orca_handle)
+                    ):
+                        return p
+
+        if workspace_path:
+            # Prefer a profile actively running inside workspace_path
+            for p, sessions in active_sessions_by_profile:
+                for s in sessions:
+                    if s.get("cwd") and self._workspace_uris_match(
+                        [s["cwd"]], workspace_path, allow_subdir=True, real_home=self.real_home
+                    ):
+                        return p
+            # Otherwise check which profile owns the most recent conversation in workspace_path
+            # (e.g. its agy process already exited on 5H quota while another pane runs a different project)
+            best_ws_p = None
+            latest_ws_mtime = ""
+            for p in profiles:
+                convo = self.get_most_recent_conversation(p["name"], workspace_path=workspace_path)
+                if convo and str(convo.get("last_modified", "")) > latest_ws_mtime:
+                    latest_ws_mtime = str(convo["last_modified"])
+                    best_ws_p = p
+            if best_ws_p:
+                return best_ws_p
+
+        # 3. Check active PIDs globally
         for p in profiles:
             if p.get("active_pids"):
                 return p
 
-        # 3. Check most recent conversation across all profiles
+        # 4. Check most recent conversation across all profiles
         best_p = None
         latest_mtime = ""
         for p in profiles:
@@ -1318,7 +1434,8 @@ class ProfileManager:
         from_identifier: str,
         to_identifier: str,
         conversation_id: Optional[str] = None,
-        sync_brain: bool = True
+        sync_brain: bool = True,
+        workspace_path: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Transfers an active conversation from one profile to another:
@@ -1341,13 +1458,48 @@ class ProfileManager:
         src_cli = Path(src_profile["profile_dir"]) / ".gemini" / "antigravity-cli"
         dst_cli = Path(dst_profile["profile_dir"]) / ".gemini" / "antigravity-cli"
 
-        # 1. Determine conversation ID
+        # 1. Determine conversation ID (preferring live active sessions over stale DB history)
         if not conversation_id:
-            recent = self.get_most_recent_conversation(src_profile["name"])
-            if not recent:
-                raise ValueError(f"No conversation found in source profile [{src_profile['name']}].")
-            conversation_id = recent["id"]
-            convo_title = recent.get("title", f"Conversation {conversation_id[:8]}")
+            active_sessions = [
+                s for s in self.get_active_profile_sessions(src_profile["name"])
+                if s.get("conversation_id")
+            ]
+            if workspace_path:
+                ws_sessions = [
+                    s for s in active_sessions
+                    if s.get("cwd") and self._workspace_uris_match(
+                        [s["cwd"]], workspace_path, allow_subdir=True, real_home=self.real_home
+                    )
+                ]
+                if ws_sessions:
+                    conversation_id = ws_sessions[0]["conversation_id"]
+                    convo_title = ws_sessions[0].get("title") or f"Conversation {conversation_id[:8]}"
+            elif active_sessions:
+                distinct_cids = []
+                for s in active_sessions:
+                    if s["conversation_id"] not in distinct_cids:
+                        distinct_cids.append(s["conversation_id"])
+                if len(distinct_cids) > 1:
+                    desc = ", ".join(
+                        f"[{s.get('project') or 'session'}] {s['conversation_id'][:8]}"
+                        for s in active_sessions
+                    )
+                    raise ValueError(
+                        f"Source profile [{src_profile['name']}] has multiple active conversations ({desc}). "
+                        "Specify 'conversation_id' explicitly to avoid switching the wrong project."
+                    )
+                conversation_id = active_sessions[0]["conversation_id"]
+                convo_title = active_sessions[0].get("title") or f"Conversation {conversation_id[:8]}"
+
+            if not conversation_id:
+                recent = self.get_most_recent_conversation(
+                    src_profile["name"], workspace_path=workspace_path
+                )
+                if not recent:
+                    ws_note = f" for workspace '{workspace_path}'" if workspace_path else ""
+                    raise ValueError(f"No conversation found in source profile [{src_profile['name']}]{ws_note}.")
+                conversation_id = recent["id"]
+                convo_title = recent.get("title", f"Conversation {conversation_id[:8]}")
         else:
             convo_title = f"Conversation {conversation_id[:8]}"
 
@@ -1508,13 +1660,18 @@ class ProfileManager:
         min_buffer_pct: Optional[float] = None
     ) -> int:
         """Executes conversation handover and launches agy in target profile."""
+        try:
+            ws_cwd = os.getcwd()
+        except Exception:
+            ws_cwd = None
+
         # 1. Resolve source profile
         if from_identifier:
             src_profile = self.find_profile(from_identifier)
             if not src_profile:
                 raise ValueError(f"Source profile '{from_identifier}' not found.")
         else:
-            src_profile = self.get_active_or_recent_profile()
+            src_profile = self.get_active_or_recent_profile(workspace_path=ws_cwd)
             if not src_profile:
                 raise ValueError("No active or configured profile found.")
 
@@ -1529,7 +1686,9 @@ class ProfileManager:
                 raise ValueError("No eligible target profile available with ready quota.")
 
         # 3. Perform relay
-        info = self.relay_conversation(src_profile["name"], dst_profile["name"], conversation_id)
+        info = self.relay_conversation(
+            src_profile["name"], dst_profile["name"], conversation_id, workspace_path=ws_cwd
+        )
 
         # 4. Launch in target profile
         args = ["--conversation", info["conversation_id"]] + (agy_args or [])
@@ -1548,11 +1707,19 @@ class ProfileManager:
         profile_name: str,
         profile_id: Any,
         conversation_id: Optional[str] = None,
-        pane_info: Optional[Dict[str, Any]] = None
+        pane_info: Optional[Dict[str, Any]] = None,
+        cwd: Optional[str] = None,
+        child_pid: Optional[int] = None,
     ) -> None:
-        """Registers a running SessionRunner supervisor session."""
+        """Registers or updates a running SessionRunner supervisor session."""
         sup_file = self._get_supervisors_file()
         lock_file = self.base_dir / "supervisors.lock"
+        resolved_cwd = cwd
+        if resolved_cwd is None:
+            try:
+                resolved_cwd = os.getcwd()
+            except Exception:
+                resolved_cwd = ""
         with file_lock(lock_file):
             data = {}
             if sup_file.is_file():
@@ -1571,13 +1738,16 @@ class ProfileManager:
                 except (OSError, ValueError):
                     pass
 
+            prev = active_data.get(str(pid), {})
             active_data[str(pid)] = {
                 "pid": pid,
                 "profile_name": profile_name,
                 "profile_id": profile_id,
                 "conversation_id": conversation_id or "",
-                "started_at": time.time(),
-                "pane_info": pane_info or {}
+                "cwd": resolved_cwd or prev.get("cwd", ""),
+                "child_pid": child_pid,
+                "started_at": prev.get("started_at") or time.time(),
+                "pane_info": pane_info if pane_info is not None else prev.get("pane_info", {}),
             }
 
             tmp_file = sup_file.with_suffix(".tmp")
@@ -1607,12 +1777,263 @@ class ProfileManager:
                 except Exception:
                     pass
 
+    @staticmethod
+    def _read_proc_cwd(pid: Optional[int]) -> str:
+        if not pid or pid <= 0:
+            return ""
+        try:
+            cwd_link = Path(f"/proc/{pid}/cwd")
+            if cwd_link.is_symlink():
+                return os.readlink(cwd_link)
+        except OSError:
+            pass
+        return ""
+
+    @staticmethod
+    def _read_proc_ppid(pid: Optional[int]) -> Optional[int]:
+        if not pid or pid <= 0:
+            return None
+        try:
+            stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="ignore")
+            rparen = stat_text.rfind(")")
+            if rparen != -1:
+                fields = stat_text[rparen + 2 :].split()
+                if len(fields) >= 2 and fields[1].isdigit():
+                    return int(fields[1])
+        except Exception:
+            pass
+        return None
+
+    @staticmethod
+    def _read_proc_cmdline_args(pid: Optional[int]) -> List[str]:
+        if not pid or pid <= 0:
+            return []
+        try:
+            raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+            return [p.decode("utf-8", errors="ignore") for p in raw.split(b"\x00") if p]
+        except Exception:
+            return []
+
+    def _resolve_process_root_cid(
+        self,
+        profile_name: str,
+        pid: int,
+        cwd: str,
+        summary_cache: Tuple[List[Dict[str, Any]], Dict[str, Dict[str, Any]], Dict[str, str]],
+    ) -> Tuple[str, bool]:
+        """
+        Returns (root_cid, fd_dir_available) for a live agy process.
+        Prefers open /conversations/*.db FDs; only falls back to cmdline if no other DB is open.
+        """
+        _, by_id, _ = summary_cache
+        fd_available = Path(f"/proc/{pid}/fd").is_dir()
+        open_cids = inspect_agy_process_conversations(pid)
+        if open_cids:
+            roots: List[str] = []
+            for cid in open_cids:
+                info = self.resolve_root_conversation(profile_name, cid, _summary_cache=summary_cache)
+                rid = cid if not info["is_subagent"] else (
+                    info["id"] if (info["root_db_exists"] and info["id"]) else ""
+                )
+                if rid and rid not in roots:
+                    roots.append(rid)
+            if len(roots) > 1 and cwd:
+                for rid in roots:
+                    meta = by_id.get(rid)
+                    if meta and self._workspace_uris_match(
+                        meta.get("workspace_uris"), cwd, allow_subdir=True, real_home=self.real_home
+                    ):
+                        return rid, fd_available
+            if roots:
+                return roots[0], fd_available
+            return "", fd_available
+
+        # No open conversation DB in /proc/<pid>/fd (e.g. startup window or non-Linux): check cmdline
+        cmd_cid = extract_cid_from_args(self._read_proc_cmdline_args(pid))
+        if cmd_cid:
+            info = self.resolve_root_conversation(profile_name, cmd_cid, _summary_cache=summary_cache)
+            rid = cmd_cid if not info["is_subagent"] else (
+                info["id"] if (info["root_db_exists"] and info["id"]) else ""
+            )
+            return rid, fd_available
+        return "", fd_available
+
+    def get_active_profile_sessions(self, profile_identifier: str) -> List[Dict[str, Any]]:
+        """
+        Discovers live running sessions (supervisors + agy processes) for a profile,
+        binding each live session to its true open conversation_id and workspace/project.
+        """
+        registry = self._load_registry()
+        norm = str(profile_identifier or "").strip().lower()
+        target_p = None
+        for p in registry.get("profiles", []):
+            if (
+                str(p.get("id", "")).lower() == norm
+                or str(p.get("name", "")).lower() == norm
+                or str(p.get("email", "")).lower() == norm
+            ):
+                target_p = p
+                break
+        if not target_p:
+            return []
+
+        pname = target_p["name"]
+        pdir = self.get_profile_dir(pname)
+        summary_cache = self._load_conversation_summary_rows(pname)
+        _, by_id, _ = summary_cache
+
+        # 1. Collect alive supervisors registered for this profile
+        sups_by_pid: Dict[int, Dict[str, Any]] = {}
+        sup_file = self._get_supervisors_file()
+        if sup_file.is_file():
+            try:
+                raw_sups = json.loads(sup_file.read_text(encoding="utf-8"))
+                for spid_str, info in raw_sups.items():
+                    try:
+                        spid = int(spid_str)
+                        if (
+                            isinstance(info, dict)
+                            and info.get("profile_name") == pname
+                            and is_process_alive(spid)
+                        ):
+                            sups_by_pid[spid] = info
+                    except (ValueError, OSError):
+                        pass
+            except Exception:
+                pass
+
+        # 2. Collect live agy OS processes for this profile (excluding supervisor Python PIDs)
+        all_pids = get_profile_active_pids(pdir)
+        agy_pids = [pid for pid in all_pids if pid not in sups_by_pid and is_process_alive(pid)]
+
+        paired_agy_by_sup: Dict[int, int] = {}
+        claimed_agy: set = set()
+        for spid, sinfo in sups_by_pid.items():
+            cpid = sinfo.get("child_pid")
+            if isinstance(cpid, int) and cpid > 0 and is_process_alive(cpid):
+                paired_agy_by_sup[spid] = cpid
+                claimed_agy.add(cpid)
+
+        for apid in agy_pids:
+            if apid in claimed_agy:
+                continue
+            ppid = self._read_proc_ppid(apid)
+            if ppid and ppid in sups_by_pid and ppid not in paired_agy_by_sup:
+                paired_agy_by_sup[ppid] = apid
+                claimed_agy.add(apid)
+
+        sessions: List[Dict[str, Any]] = []
+        seen_keys: set = set()
+
+        def _project_from_meta_or_cwd(cid_val: str, cwd_val: str) -> str:
+            if cwd_val:
+                proj = detect_project_name(Path(cwd_val), real_home=self.real_home)
+                if proj:
+                    return proj
+            meta = by_id.get(cid_val) if cid_val else None
+            if meta:
+                uris = self._parse_workspace_uris(meta.get("workspace_uris"))
+                if uris:
+                    return detect_project_name(Path(uris[0]), real_home=self.real_home) or Path(uris[0]).name
+            return ""
+
+        def _append_session(
+            cid_val: str,
+            cwd_val: str,
+            pid_val: int,
+            sup_pid_val: Optional[int],
+            pane_info_val: Dict[str, Any],
+        ) -> None:
+            pane_id = (
+                pane_info_val.get("herdr_pane_id")
+                or pane_info_val.get("tmux_pane")
+                or pane_info_val.get("orca_terminal_handle")
+                or ""
+            )
+            dedup_key = (cid_val, pane_id or self._normalize_workspace_path(cwd_val) or str(pid_val))
+            if dedup_key in seen_keys:
+                return
+            seen_keys.add(dedup_key)
+            meta = by_id.get(cid_val) if cid_val else None
+            title = (
+                meta["title"]
+                if meta and meta.get("title")
+                else (f"Conversation {cid_val[:8]}" if cid_val else "")
+            )
+            sessions.append({
+                "conversation_id": cid_val,
+                "title": title,
+                "cwd": cwd_val,
+                "project": _project_from_meta_or_cwd(cid_val, cwd_val),
+                "pane_id": pane_id,
+                "pane_info": pane_info_val,
+                "pid": pid_val,
+                "supervisor_pid": sup_pid_val,
+            })
+
+        # 3. Build sessions for registered supervisors
+        for spid, sinfo in sups_by_pid.items():
+            apid = paired_agy_by_sup.get(spid)
+            scwd = (
+                sinfo.get("cwd")
+                or (self._read_proc_cwd(apid) if apid else "")
+                or self._read_proc_cwd(spid)
+            )
+            pinfo = sinfo.get("pane_info") or {}
+            live_cid = ""
+            fd_checked = False
+            if apid:
+                live_cid, fd_checked = self._resolve_process_root_cid(pname, apid, scwd, summary_cache)
+
+            if not live_cid and not fd_checked:
+                reg_cid = str(sinfo.get("conversation_id") or "").strip()
+                if reg_cid:
+                    rinfo = self.resolve_root_conversation(pname, reg_cid, _summary_cache=summary_cache)
+                    live_cid = reg_cid if not rinfo["is_subagent"] else (
+                        rinfo["id"] if (rinfo["root_db_exists"] and rinfo["id"]) else ""
+                    )
+
+            # When paused between runs (no live child agy process) and conversation_id wasn't recorded,
+            # infer strictly within this supervisor's own workspace (never crossing projects!)
+            if not live_cid and not apid and scwd:
+                recent_ws = self.get_most_recent_conversation(pname, workspace_path=scwd)
+                if recent_ws:
+                    live_cid = recent_ws["id"]
+
+            _append_session(live_cid, scwd, apid or spid, spid, pinfo)
+
+        # 4. Build sessions for standalone agy processes (e.g. --direct mode or legacy supervisor)
+        for apid in agy_pids:
+            if apid in claimed_agy:
+                continue
+            acwd = self._read_proc_cwd(apid)
+            env_vars = self._read_proc_environ(apid)
+            pinfo = {
+                "herdr_pane_id": env_vars.get("HERDR_PANE_ID"),
+                "hc_terminal_id": env_vars.get("HC_TERMINAL_ID"),
+                "tmux_pane": env_vars.get("TMUX_PANE"),
+                "orca_terminal_handle": env_vars.get("ORCA_TERMINAL_HANDLE"),
+            }
+            live_cid, fd_checked = self._resolve_process_root_cid(pname, apid, acwd, summary_cache)
+            if not live_cid and not fd_checked and acwd:
+                recent_ws = self.get_most_recent_conversation(pname, workspace_path=acwd)
+                if recent_ws:
+                    live_cid = recent_ws["id"]
+            _append_session(live_cid, acwd, apid, None, pinfo)
+
+        sessions.sort(key=lambda s: (0 if s.get("conversation_id") else 1))
+        return sessions
+
     def find_active_supervisor(
         self,
         profile_identifier: Optional[str] = None,
-        conversation_id: Optional[str] = None
+        conversation_id: Optional[str] = None,
+        workspace_path: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
-        """Locates an active supervisor process matching conversation_id or profile."""
+        """
+        Locates an active supervisor process matching conversation_id or profile.
+        Strictly refuses to hijack a supervisor running a different conversation or different workspace.
+        """
         sup_file = self._get_supervisors_file()
         if not sup_file.is_file():
             return None
@@ -1627,22 +2048,95 @@ class ProfileManager:
             target_p = self.find_profile(profile_identifier) if profile_identifier else None
             target_p_name = target_p["name"] if target_p else (str(profile_identifier) if profile_identifier else None)
 
-            active_data = {}
-            matched_supervisor = None
+            convo_workspaces = (
+                self.get_conversation_workspace_paths(conversation_id, fallback_cwd=False)
+                if conversation_id
+                else []
+            )
+            if workspace_path and not convo_workspaces:
+                convo_workspaces = [workspace_path]
+
+            active_data: Dict[str, Any] = {}
+            exact_match: Optional[Dict[str, Any]] = None
+            workspace_fallbacks: List[Dict[str, Any]] = []
+            unscoped_fallbacks: List[Dict[str, Any]] = []
+
+            # Map child agy processes by ppid in case legacy supervisor lacks child_pid
+            agy_by_ppid: Dict[int, int] = {}
+            if target_p_name:
+                pdir = self.get_profile_dir(target_p_name)
+                for apid in get_profile_active_pids(pdir):
+                    if str(apid) not in data:
+                        ppid = self._read_proc_ppid(apid)
+                        if ppid:
+                            agy_by_ppid[ppid] = apid
+
+            summary_caches: Dict[str, Any] = {}
 
             for spid_str, info in data.items():
                 try:
                     spid = int(spid_str)
-                    if is_process_alive(spid):
-                        active_data[spid_str] = info
+                    if not is_process_alive(spid):
+                        continue
+                    active_data[spid_str] = info
 
-                        # 1. Match by conversation_id if provided
-                        if conversation_id and info.get("conversation_id") == conversation_id:
-                            matched_supervisor = info
-                        # 2. Match by profile name/id if not yet matched by conversation
-                        elif not matched_supervisor and target_p_name:
-                            if info.get("profile_name") == target_p_name or str(info.get("profile_id")) == str(profile_identifier):
-                                matched_supervisor = info
+                    pname = str(info.get("profile_name") or "")
+                    sup_cwd = str(info.get("cwd") or "") or self._read_proc_cwd(spid)
+                    cpid = info.get("child_pid")
+                    if not (isinstance(cpid, int) and cpid > 0 and is_process_alive(cpid)):
+                        cpid = agy_by_ppid.get(spid)
+
+                    live_cid = ""
+                    fd_checked = False
+                    if cpid and pname:
+                        scache = summary_caches.setdefault(pname, self._load_conversation_summary_rows(pname))
+                        live_cid, fd_checked = self._resolve_process_root_cid(pname, cpid, sup_cwd, scache)
+
+                    reg_cid = str(info.get("conversation_id") or "").strip()
+                    effective_cid = live_cid or ("" if fd_checked else reg_cid)
+
+                    # 1. Exact conversation_id match
+                    if conversation_id and (
+                        effective_cid == conversation_id
+                        or (not live_cid and not fd_checked and reg_cid == conversation_id)
+                    ):
+                        exact_match = info
+                        continue
+
+                    # 2. Profile match (with strict cross-conversation and cross-workspace guards)
+                    profile_matches = bool(
+                        target_p_name
+                        and (
+                            pname == target_p_name
+                            or str(info.get("profile_id")) == str(profile_identifier)
+                        )
+                    )
+                    if not profile_matches:
+                        continue
+
+                    if not conversation_id:
+                        if convo_workspaces and sup_cwd:
+                            if self._workspace_uris_match(
+                                convo_workspaces, sup_cwd, allow_subdir=True, real_home=self.real_home
+                            ):
+                                workspace_fallbacks.append(info)
+                        else:
+                            unscoped_fallbacks.append(info)
+                        continue
+
+                    # Never hijack a supervisor actively running a different conversation!
+                    if effective_cid and effective_cid != conversation_id:
+                        continue
+
+                    # Never hijack a supervisor running in a different project workspace!
+                    if convo_workspaces and sup_cwd:
+                        if self._workspace_uris_match(
+                            convo_workspaces, sup_cwd, allow_subdir=True, real_home=self.real_home
+                        ):
+                            workspace_fallbacks.append(info)
+                        continue
+
+                    unscoped_fallbacks.append(info)
                 except (OSError, ValueError):
                     pass
 
@@ -1655,7 +2149,17 @@ class ProfileManager:
                 except Exception:
                     pass
 
-            return matched_supervisor
+            if exact_match:
+                return exact_match
+            if len(workspace_fallbacks) == 1:
+                return workspace_fallbacks[0]
+            if workspace_fallbacks and not conversation_id:
+                return workspace_fallbacks[0]
+            if not conversation_id and unscoped_fallbacks:
+                return unscoped_fallbacks[0]
+            if conversation_id and not convo_workspaces and len(unscoped_fallbacks) == 1:
+                return unscoped_fallbacks[0]
+            return None
 
     def dispatch_relay_to_supervisor(
         self,
@@ -1707,9 +2211,14 @@ class ProfileManager:
             pass
         return env
 
-    def get_conversation_workspace_paths(self, conversation_id: str) -> List[str]:
-        """Finds candidate workspace directories associated with a conversation_id."""
-        paths = set()
+    def get_conversation_workspace_paths(
+        self,
+        conversation_id: str,
+        *,
+        fallback_cwd: bool = False,
+    ) -> List[str]:
+        """Finds workspace directories recorded for conversation_id (without polluting server's os.getcwd())."""
+        paths: List[str] = []
         if not conversation_id:
             return []
 
@@ -1728,27 +2237,21 @@ class ProfileManager:
                     row = cur.fetchone()
                     conn.close()
                     if row and row[0]:
-                        try:
-                            uris = json.loads(row[0]) if isinstance(row[0], str) else row[0]
-                            if isinstance(uris, list):
-                                for u in uris:
-                                    if str(u).startswith("file://"):
-                                        paths.add(str(u)[7:])
-                                    else:
-                                        paths.add(str(u))
-                        except Exception:
-                            pass
+                        for norm_u in self._parse_workspace_uris(row[0]):
+                            if norm_u not in paths:
+                                paths.append(norm_u)
                 except Exception:
                     pass
 
-        try:
-            cwd = os.getcwd()
-            if cwd:
-                paths.add(cwd)
-        except Exception:
-            pass
+        if fallback_cwd and not paths:
+            try:
+                cwd = self._normalize_workspace_path(os.getcwd())
+                if cwd:
+                    paths.append(cwd)
+            except Exception:
+                pass
 
-        return list(paths)
+        return paths
 
     def dispatch_relay_to_multiplexer(
         self,
@@ -1781,7 +2284,7 @@ class ProfileManager:
         else:
             cmd_str = f"agy-multi run {target_id or target_name} --conversation {conversation_id}"
 
-        candidate_paths = self.get_conversation_workspace_paths(conversation_id)
+        candidate_paths = self.get_conversation_workspace_paths(conversation_id, fallback_cwd=False)
         pane_cwd = Path(candidate_paths[0]) if candidate_paths else None
         pane_title = format_terminal_title(
             target_name,
@@ -1790,6 +2293,18 @@ class ProfileManager:
             cwd=pane_cwd,
             real_home=self.real_home,
         )
+
+        def _cwd_matches_convo(reported_cwd: Optional[str]) -> bool:
+            if not reported_cwd or not candidate_paths:
+                return False
+            return self._workspace_uris_match(
+                candidate_paths, reported_cwd, allow_subdir=True, real_home=self.real_home
+            )
+
+        def _cwd_conflicts_with_convo(reported_cwd: Optional[str]) -> bool:
+            if not reported_cwd or not candidate_paths:
+                return False
+            return not _cwd_matches_convo(reported_cwd)
 
         # 1. Scan for any running OS process or active supervisor associated with this conversation
         running_proc = find_process_running_conversation(conversation_id)
@@ -1851,13 +2366,16 @@ class ProfileManager:
                         if conversation_id[:8] in lbl or conversation_id[:8] in title:
                             score += 200
                         # Priority 4: From profile in label/title
+                        cwd = p.get("cwd") or p.get("foreground_cwd")
+                        # Never hijack a pane belonging to a different project workspace unless explicitly bound to this conversation
+                        if score < 200 and _cwd_conflicts_with_convo(cwd):
+                            continue
                         if from_name and (from_name in lbl or from_name in title):
                             score += 100
                         if from_id and f"[P{from_id}]" in lbl:
                             score += 100
                         # Priority 5: CWD matches conversation workspace
-                        cwd = p.get("cwd") or p.get("foreground_cwd")
-                        if cwd and cwd in candidate_paths:
+                        if _cwd_matches_convo(cwd):
                             score += 50
                         # Priority 6: Focused pane bonus
                         if p.get("focused") is True:
@@ -1918,11 +2436,13 @@ class ProfileManager:
                             score += 1000
                         if conversation_id[:8] in ttitle:
                             score += 200
+                        if score < 200 and _cwd_conflicts_with_convo(tpath):
+                            continue
                         if from_name and from_name in ttitle:
                             score += 100
                         if from_id and f"[P{from_id}]" in ttitle:
                             score += 100
-                        if tpath and tpath in candidate_paths:
+                        if _cwd_matches_convo(tpath):
                             score += 50
                         if tact == "1":
                             score += 20
@@ -1984,12 +2504,14 @@ class ProfileManager:
                         ttitle = str(t.get("title") or "")
                         if conversation_id[:8] in ttitle:
                             score += 200
+                        tpath = t.get("worktreePath")
+                        if score < 200 and _cwd_conflicts_with_convo(tpath):
+                            continue
                         if from_name and from_name in ttitle:
                             score += 100
                         if from_id and f"[P{from_id}]" in ttitle:
                             score += 100
-                        tpath = t.get("worktreePath")
-                        if tpath and any(str(tpath).lower() == str(cp).lower() for cp in candidate_paths):
+                        if _cwd_matches_convo(tpath):
                             score += 50
                         
                         if score >= 50:

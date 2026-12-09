@@ -493,6 +493,33 @@ def _read_convo_db_steps(db_path: Path) -> list:
     return parsed_steps
 
 
+def _extract_project_from_workspace_uris(raw_ws: Any) -> str:
+    if not raw_ws:
+        return ""
+    uris = []
+    if isinstance(raw_ws, str):
+        s = raw_ws.strip()
+        if s.startswith("["):
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, list):
+                    uris = [str(u) for u in parsed if u]
+            except Exception:
+                uris = [s]
+        elif s:
+            uris = [s]
+    elif isinstance(raw_ws, list):
+        uris = [str(u) for u in raw_ws if u]
+    for u in uris:
+        text = u.strip()
+        if text.startswith("file://"):
+            text = urllib.parse.unquote(text[7:])
+        name = os.path.basename(text.rstrip("/\\"))
+        if name:
+            return name
+    return ""
+
+
 def scan_conversations_dir(
     data_dir: Path,
     current_ts: Optional[float] = None,
@@ -514,11 +541,14 @@ def scan_conversations_dir(
             cols = {r[1] for r in cur.execute("PRAGMA table_info(conversation_summaries);").fetchall()}
             has_parent_col = "parent_conversation_id" in cols
             has_depth_col = "nesting_depth" in cols
+            has_ws_col = "workspace_uris" in cols
             select_cols = ["conversation_id", "title", "last_modified_time"]
             if has_parent_col:
                 select_cols.append("parent_conversation_id")
             if has_depth_col:
                 select_cols.append("nesting_depth")
+            if has_ws_col:
+                select_cols.append("workspace_uris")
             cur.execute(f"SELECT {', '.join(select_cols)} FROM conversation_summaries;")
             for row in cur.fetchall():
                 cid = row[0]
@@ -527,6 +557,7 @@ def scan_conversations_dir(
                 idx = 3
                 parent_id = ""
                 depth = 0
+                ws_uris = ""
                 if has_parent_col:
                     parent_id = str(row[idx] or "").strip()
                     idx += 1
@@ -535,13 +566,34 @@ def scan_conversations_dir(
                         depth = int(row[idx] or 0)
                     except (TypeError, ValueError):
                         depth = 0
+                    idx += 1
+                if has_ws_col:
+                    ws_uris = str(row[idx] or "").strip()
                 convo_titles[cid] = {
                     "title": title or "Untitled Conversation",
                     "last_modified": last_mod or "",
                     "is_subagent": bool(parent_id or depth > 0),
                     "parent_conversation_id": parent_id,
+                    "workspace_uris": ws_uris,
+                    "project": _extract_project_from_workspace_uris(ws_uris),
                 }
             conn.close()
+            # Propagate active subagent last_modified timestamps up to their root conversation
+            for cid, meta in list(convo_titles.items()):
+                if not meta.get("is_subagent") or not meta.get("last_modified"):
+                    continue
+                visited = {cid}
+                curr_parent = meta.get("parent_conversation_id", "")
+                while curr_parent and curr_parent not in visited:
+                    visited.add(curr_parent)
+                    pmeta = convo_titles.get(curr_parent)
+                    if not pmeta:
+                        break
+                    if str(meta["last_modified"]) > str(pmeta.get("last_modified") or ""):
+                        pmeta["last_modified"] = meta["last_modified"]
+                    if not pmeta.get("is_subagent"):
+                        break
+                    curr_parent = pmeta.get("parent_conversation_id", "")
         except Exception:
             pass
 
@@ -683,6 +735,8 @@ def scan_conversations_dir(
                     "last_modified": meta_info["last_modified"],
                     "is_subagent": bool(meta_info.get("is_subagent", False)),
                     "parent_conversation_id": meta_info.get("parent_conversation_id", ""),
+                    "workspace_uris": meta_info.get("workspace_uris", ""),
+                    "project": meta_info.get("project", ""),
                     "requests": convo_reqs,
                     "prompt_tokens": convo_prompt,
                     "candidate_tokens": convo_candidate,
@@ -2176,6 +2230,11 @@ def get_all_usage(
         raw_usages = []
 
     for u in raw_usages:
+        if hasattr(manager, "get_active_profile_sessions"):
+            try:
+                u["active_sessions"] = manager.get_active_profile_sessions(u["name"])
+            except Exception:
+                u["active_sessions"] = []
         accounts_usage.append(u)
         if not u.get("show_on_dashboard", True):
             continue
@@ -5250,7 +5309,7 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
         }} else if (!acc.active_pids || acc.active_pids.length === 0) {{
           canInitiateRelay = false;
           relayDisabledReason = t('relayDisabledIdle');
-        }} else if (!acc.conversations || acc.conversations.length === 0) {{
+        }} else if ((!acc.active_sessions || !acc.active_sessions.some(s => s && s.conversation_id)) && (!acc.conversations || acc.conversations.length === 0)) {{
           canInitiateRelay = false;
           relayDisabledReason = t('relayDisabledNoConvo');
         }}
@@ -6723,12 +6782,39 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
     let selectedTargetName = '';
     let selectedTargetId = '';
 
-    function openRelayModal(srcName, cid, encodedTitle) {{
+    function onRelayConvoSelectChange(val) {{
+      if (val) currentRelayCid = val;
+    }}
+
+    function openRelayModal(srcName, cid, encodedTitle, sessionChoices) {{
       currentRelayFrom = srcName;
       currentRelayCid = cid;
       const title = decodeURIComponent(encodedTitle || '');
       document.getElementById('modal-relay-from-text').innerText = srcName;
-      document.getElementById('modal-relay-convo-text').innerText = `${{title}} (${{cid.slice(0, 8)}}...)`;
+      const convoTextEl = document.getElementById('modal-relay-convo-text');
+      const convoSelectEl = document.getElementById('modal-relay-convo-select');
+      const choices = Array.isArray(sessionChoices) ? sessionChoices.filter(c => c && c.id) : [];
+      if (convoSelectEl && choices.length > 1) {{
+        convoSelectEl.innerHTML = '';
+        choices.forEach(ch => {{
+          const opt = document.createElement('option');
+          opt.value = ch.id;
+          opt.textContent = ch.label || `${{ch.title || 'Session'}} (${{ch.id.slice(0, 8)}}...)`;
+          if (ch.id === cid) opt.selected = true;
+          convoSelectEl.appendChild(opt);
+        }});
+        currentRelayCid = convoSelectEl.value || cid;
+        convoSelectEl.style.display = 'block';
+        if (convoTextEl) convoTextEl.style.display = 'none';
+      }} else {{
+        if (convoSelectEl) convoSelectEl.style.display = 'none';
+        if (convoTextEl) {{
+          convoTextEl.style.display = 'inline';
+          convoTextEl.innerText = (choices.length === 1 && choices[0].label)
+            ? choices[0].label
+            : (cid ? `${{title}} (${{cid.slice(0, 8)}}...)` : title);
+        }}
+      }}
       document.getElementById('relay-result-box').style.display = 'none';
       const animBox = document.getElementById('relay-anim-container');
       if (animBox) {{
@@ -6904,21 +6990,65 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
     function openAccountRelay(srcName) {{
       const acc = data.accounts.find(a => a.name === srcName);
       if (!acc || !acc.active_pids || acc.active_pids.length === 0) return;
-      const convos = acc ? acc.conversations : [];
-      let targetConvo = convos.find(c => !c.is_subagent) || null;
-      if (convos.length && convos[0].is_subagent && convos[0].parent_conversation_id) {{
+
+      const otherRunningCids = new Set();
+      (data.accounts || []).forEach(other => {{
+        if (!other || other.name === srcName) return;
+        (other.active_sessions || []).forEach(s => {{
+          if (s && s.conversation_id) otherRunningCids.add(s.conversation_id);
+        }});
+      }});
+
+      const choices = [];
+      const seenChoiceIds = new Set();
+      const liveSessions = (acc.active_sessions || []).filter(s => s && s.conversation_id);
+      liveSessions.forEach(s => {{
+        if (seenChoiceIds.has(s.conversation_id)) return;
+        seenChoiceIds.add(s.conversation_id);
+        const tags = [];
+        if (s.project) tags.push(s.project);
+        if (s.pane_id) tags.push(s.pane_id);
+        const prefix = tags.length ? `[${{tags.join(' · ')}}] ` : '';
+        const sTitle = s.title || 'Active Session';
+        choices.push({{
+          id: s.conversation_id,
+          title: sTitle,
+          label: `${{prefix}}${{sTitle}} (${{s.conversation_id.slice(0, 8)}}...)`
+        }});
+      }});
+
+      if (!choices.length) {{
+        const convos = acc.conversations || [];
         const byId = new Map(convos.map(c => [c.id, c]));
-        let cur = convos[0];
-        const visited = new Set();
-        while (cur && cur.is_subagent && cur.parent_conversation_id && !visited.has(cur.id)) {{
-          visited.add(cur.id);
-          cur = byId.get(cur.parent_conversation_id);
-        }}
-        if (cur && !cur.is_subagent) targetConvo = cur;
+        const fallbackChoices = [];
+        convos.forEach(c => {{
+          let root = c;
+          if (c.is_subagent && c.parent_conversation_id) {{
+            const visited = new Set();
+            while (root && root.is_subagent && root.parent_conversation_id && !visited.has(root.id)) {{
+              visited.add(root.id);
+              root = byId.get(root.parent_conversation_id);
+            }}
+          }}
+          if (!root || root.is_subagent || seenChoiceIds.has(root.id)) return;
+          seenChoiceIds.add(root.id);
+          const prefix = root.project ? `[${{root.project}}] ` : '';
+          const rTitle = root.title || 'Active Session';
+          fallbackChoices.push({{
+            id: root.id,
+            title: rTitle,
+            label: `${{prefix}}${{rTitle}} (${{root.id.slice(0, 8)}}...)`,
+            runningElsewhere: otherRunningCids.has(root.id)
+          }});
+        }});
+        const nonConflicting = fallbackChoices.filter(item => !item.runningElsewhere);
+        (nonConflicting.length ? nonConflicting : fallbackChoices).forEach(item => choices.push(item));
       }}
-      const cid = targetConvo ? targetConvo.id : '';
-      const title = targetConvo ? (targetConvo.title || 'Active Session') : 'Current Task';
-      openRelayModal(srcName, cid, encodeURIComponent(title));
+
+      const primary = choices[0] || null;
+      const cid = primary ? primary.id : '';
+      const title = primary ? (primary.title || 'Active Session') : 'Current Task';
+      openRelayModal(srcName, cid, encodeURIComponent(title), choices);
     }}
 
     function openQuickRelay(srcName) {{
@@ -7299,9 +7429,10 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
           <span style="color: var(--text-muted);" id="lbl-relay-from">源账号:</span>
           <strong id="modal-relay-from-text" style="color: var(--accent-blue);">--</strong>
         </div>
-        <div style="display: flex; gap: 0.5rem;">
-          <span style="color: var(--text-muted);" id="lbl-relay-convo">接力会话:</span>
+        <div style="display: flex; gap: 0.5rem; align-items: center;">
+          <span style="color: var(--text-muted); flex-shrink: 0;" id="lbl-relay-convo">接力会话:</span>
           <span id="modal-relay-convo-text" class="mono" style="color: #fff; word-break: break-all;">--</span>
+          <select id="modal-relay-convo-select" class="mono" onchange="onRelayConvoSelectChange(this.value)" style="display: none; flex: 1; min-width: 0; padding: 0.35rem 0.5rem; border-radius: 6px; background: #0f172a; color: #f8fafc; border: 1px solid rgba(56, 189, 248, 0.4); font-size: 0.75rem;"></select>
         </div>
       </div>
 
