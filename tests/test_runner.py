@@ -1140,3 +1140,219 @@ def test_session_runner_relay_not_aborted_on_child_sigint_exit(tmp_path, monkeyp
 
     for code in (130, -getattr(_sig, "SIGINT", 2), 143):
         _run_case(code)
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or not Path("/proc").is_dir(),
+    reason="Real /proc + SIGUSR1/SIGINT subprocess integration test requires Linux/POSIX",
+)
+def test_real_subprocess_sigusr1_presence_lock_and_sigint_escalation_e2e(tmp_path):
+    """
+    Zero-mock OS-level integration test exercising the real relay chain end-to-end:
+    1. Real SessionRunner subprocess launches a real fake `agy` executable in `chewitup_dir`
+       with a STALE `--conversation <other_proj_cid>` CLI arg.
+    2. Fake `agy` #1 holds a real open FD to `presence/<chew_cid>.lock` (with `.db` closed,
+       matching real Antigravity CLI between turns / after 5H 429), swallows the 1st SIGINT
+       (matching TUI "Press Ctrl+C again to exit"), and flushes SQLite WAL + exits 130 on 2nd SIGINT.
+    3. Real `ProfileManager` verifies live `/proc/<pid>/fd` presence-lock discovery, rejects
+       cross-project hijack for `<other_proj_cid>`, and dispatches a real OS SIGUSR1 + sentinel
+       file to the SessionRunner PID.
+    4. Real SessionRunner escalates SIGINT, survives child exit code 130, runs real SQLite
+       Online Backup to `myway`, and relaunches fake `agy` #2 on `myway` with `--conversation <chew_cid>`.
+    """
+    import signal as _sig
+    import subprocess
+    import time
+
+    mock_home = tmp_path / "home"
+    mock_home.mkdir()
+    base_dir = tmp_path / "profiles"
+    chewitup_dir = tmp_path / "chewitup"
+    agy_multi_dir = tmp_path / "agy-multi"
+    fake_bin = tmp_path / "bin"
+    for d in (chewitup_dir, agy_multi_dir, fake_bin):
+        d.mkdir()
+
+    mgr = ProfileManager(base_dir=base_dir, real_home=mock_home)
+    mgr.add_profile("panya", "panya@example.com", custom_id="1")
+    mgr.add_profile("myway", "myway@example.com", custom_id="2")
+
+    panya_cli = mgr.get_profile_dir("panya") / ".gemini" / "antigravity-cli"
+    chew_cid = "09542dad-b34a-4fff-a7dd-c86c3b4d1018"
+    other_proj_cid = "5c217a9f-1ac1-481b-90d0-b40c6b5ef514"
+
+    _create_convo_db(panya_cli / "conversations", chew_cid)
+    _create_convo_db(panya_cli / "conversations", other_proj_cid)
+    _init_summaries_db(
+        panya_cli,
+        [
+            (other_proj_cid, "AGY Multi Old Task", "2026-12-08 15:26:32+00:00", json.dumps([f"file://{agy_multi_dir}"]), "", "", 0),
+            (chew_cid, "Chewitup Live Task", "2026-12-08 15:24:09+00:00", json.dumps([f"file://{chewitup_dir}"]), "", "", 0),
+        ],
+    )
+
+    trace_file = tmp_path / "invocations.jsonl"
+    ready_file = tmp_path / "agy_ready.flag"
+    fake_agy = fake_bin / "agy"
+    fake_agy.write_text(
+        f"""#!{sys.executable}
+import json, os, signal, sqlite3, sys, time
+from pathlib import Path
+
+home = Path(os.environ["HOME"])
+profile = os.environ.get("AGY_PROFILE_NAME", "")
+trace = Path({str(trace_file)!r})
+ready = Path({str(ready_file)!r})
+chew_cid = {chew_cid!r}
+
+with open(trace, "a", encoding="utf-8") as tf:
+    tf.write(json.dumps({{
+        "profile": profile,
+        "home": str(home),
+        "argv": sys.argv[1:],
+        "cwd": os.getcwd(),
+        "pid": os.getpid(),
+    }}) + "\\n")
+
+if profile == "panya":
+    presence_dir = home / ".gemini" / "antigravity-cli" / "presence"
+    presence_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = presence_dir / f"{{chew_cid}}.lock"
+    lock_fh = open(lock_path, "w", encoding="utf-8")
+    lock_fh.write(str(os.getpid()))
+    lock_fh.flush()
+
+    sigints = [0]
+    def on_sigint(signum, frame):
+        sigints[0] += 1
+        # Simulate real agy TUI swallowing 1st SIGINT ("Press Ctrl+C again to exit")
+        if sigints[0] >= 2:
+            # Flush a final step into WAL-mode SQLite DB before exiting with 130
+            db_path = home / ".gemini" / "antigravity-cli" / "conversations" / f"{{chew_cid}}.db"
+            conn = sqlite3.connect(db_path)
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("INSERT OR REPLACE INTO steps VALUES (99, 'flushed-before-relay');")
+            conn.commit()
+            conn.close()
+            lock_fh.close()
+            sys.exit(130)
+
+    signal.signal(signal.SIGINT, on_sigint)
+    ready.write_text(str(os.getpid()), encoding="utf-8")
+    deadline = time.time() + 20.0
+    while time.time() < deadline:
+        time.sleep(0.1)
+    lock_fh.close()
+    sys.exit(2)
+
+# Second invocation (on target profile 'myway'): verify relayed DB arrived intact, then exit 0
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    fake_agy.chmod(0o755)
+
+    repo_root = Path(__file__).resolve().parent.parent
+    runner_script = tmp_path / "run_supervisor.py"
+    runner_script.write_text(
+        f"""import sys
+from pathlib import Path
+from agy_multi.manager import ProfileManager
+from agy_multi.runner import SessionRunner
+
+mgr = ProfileManager(base_dir=Path({str(base_dir)!r}), real_home=Path({str(mock_home)!r}))
+runner = SessionRunner(
+    manager=mgr,
+    profile_identifier="panya",
+    extra_args=["--conversation", {other_proj_cid!r}],
+    poll_interval=0.5,
+)
+sys.exit(runner.run())
+""",
+        encoding="utf-8",
+    )
+
+    child_env = os.environ.copy()
+    for k in (
+        "HERDR_PANE_ID", "HERDR_TAB_ID", "HC_TERMINAL_ID",
+        "TMUX", "TMUX_PANE", "RMUX",
+        "ORCA_TERMINAL_HANDLE", "ORCA_TAB_ID", "ORCA_PANE_KEY", "ORCA_WORKSPACE_ID",
+        "AGY_PROFILE_NAME", "AGY_PROFILE_ID", "AGY_PROFILE_EMAIL",
+    ):
+        child_env.pop(k, None)
+    child_env["PATH"] = f"{fake_bin}{os.pathsep}{child_env.get('PATH', '')}"
+    child_env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{child_env.get('PYTHONPATH', '')}"
+    child_env["AGY_REAL_HOME"] = str(mock_home)
+
+    sup_proc = subprocess.Popen(
+        [sys.executable, str(runner_script)],
+        cwd=str(chewitup_dir),
+        env=child_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        # 1. Wait for fake `agy` #1 to open presence/<chew_cid>.lock
+        deadline = time.time() + 10.0
+        while time.time() < deadline and not ready_file.is_file():
+            assert sup_proc.poll() is None, f"Supervisor exited early: {sup_proc.communicate()}"
+            time.sleep(0.1)
+        assert ready_file.is_file(), "Fake agy #1 failed to start"
+
+        # 2. Wait for real SessionRunner watchdog to detect presence/<chew_cid>.lock via /proc/<pid>/fd
+        #    and sync active_supervisors.json with chew_cid (overriding stale CLI arg other_proj_cid!)
+        sup_synced = None
+        deadline = time.time() + 8.0
+        while time.time() < deadline:
+            sessions = mgr.get_active_profile_sessions("panya")
+            if sessions and sessions[0].get("conversation_id") == chew_cid:
+                sup_synced = mgr.find_active_supervisor(profile_identifier="panya", conversation_id=chew_cid)
+                if sup_synced and sup_synced.get("conversation_id") == chew_cid:
+                    break
+            time.sleep(0.15)
+
+        assert sup_synced is not None, (
+            f"Supervisor failed to sync live presence lock cid; active_sessions={mgr.get_active_profile_sessions('panya')}"
+        )
+        assert sup_synced["pid"] == sup_proc.pid
+
+        # 3. Cross-project guard: find_active_supervisor MUST refuse to match for other_proj_cid
+        assert mgr.find_active_supervisor(profile_identifier="panya", conversation_id=other_proj_cid) is None
+
+        # 4. Dispatch real OS SIGUSR1 + sentinel IPC file to SessionRunner
+        ok = mgr.dispatch_relay_to_supervisor(
+            target_pid=sup_proc.pid,
+            target_profile="myway",
+            conversation_id=chew_cid,
+        )
+        assert ok is True
+
+        # 5. Wait for full real escalation (1st SIGINT swallowed -> 1.5s timer -> 2nd SIGINT -> exit 130
+        #    -> SQLite Online Backup -> relaunch fake agy #2 on myway -> exit 0)
+        stdout, stderr = sup_proc.communicate(timeout=15.0)
+        assert sup_proc.returncode == 0, f"Expected rc=0, got {sup_proc.returncode}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+
+        # 6. Verify both real invocations and final relayed SQLite DB integrity
+        records = [json.loads(line) for line in trace_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+        assert len(records) == 2, f"Expected 2 agy invocations, got {records}"
+        assert records[0]["profile"] == "panya"
+        assert records[1]["profile"] == "myway"
+        assert "--conversation" in records[1]["argv"]
+        relayed_cid = records[1]["argv"][records[1]["argv"].index("--conversation") + 1]
+        assert relayed_cid == chew_cid
+        assert other_proj_cid not in records[1]["argv"]
+
+        dst_db = mgr.get_profile_dir("myway") / ".gemini" / "antigravity-cli" / "conversations" / f"{chew_cid}.db"
+        assert dst_db.is_file()
+        conn = sqlite3.connect(dst_db)
+        rows = conn.execute("SELECT idx, content FROM steps ORDER BY idx;").fetchall()
+        conn.close()
+        assert (99, "flushed-before-relay") in rows
+    finally:
+        if sup_proc.poll() is None:
+            try:
+                sup_proc.send_signal(_sig.SIGTERM)
+                sup_proc.wait(timeout=3.0)
+            except Exception:
+                sup_proc.kill()

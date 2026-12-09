@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **修复 `SessionRunner` 手动/自动接力时误将子进程 `SIGINT` 退出当作用户 `Ctrl+C` 中断接力的缺陷**:
   - [runner.py](agy_multi/runner.py) 仅在 `not self._relay_requested` 时将子进程 `130 / -SIGINT / 143 / -SIGTERM` 退出码判定为用户主动中断，避免看板手动切号或看门狗触发 `_interrupt_child()` 后接力被直接终止退出。
   - `_interrupt_child()` 在 Unix 下向子进程发送首个 `SIGINT` 后增加非阻塞守护定时器升级（1.5s 未退补发第二次 `SIGINT`，再 1.5s 未退发 `SIGTERM`），防止 `agy` 停在交互 TUI 提示符吞掉单次 `SIGINT` 导致切号卡死。
+  - 新增无 Mock 真实 OS 子进程端到端集成测试（`test_real_subprocess_sigusr1_presence_lock_and_sigint_escalation_e2e`），实测 `/proc/<pid>/fd` 常驻 `presence/*.lock` 检出、跨项目防劫持、真实 `SIGUSR1`、TUI 吞首次 `SIGINT` 升级、`exit 130` 存活、SQLite WAL 备份与原地拉起下一棒完整闭环。
 - **修复多项目并发与 5H 耗尽停顿时的跨项目误切会话缺陷 (Strict Workspace & Live Presence-Lock Session Binding on Relay)**:
   - **识别 `presence/<cid>.lock` 会话持久锁 (`inspect_agy_process_conversations`)**：修复 `agy` 在轮次结束或 5H 耗尽停在 TUI 提示符时关闭 `conversations/<cid>.db` 导致仅扫 `.db` FD 漏检当前活跃会话的问题；优先读取生命周期常驻的 `/presence/<cid>.lock` 并实时同步更新 `active_supervisors.json`（含 `conversation_id`、`cwd`、`child_pid`）。
   - **修复 `SessionRunner` 会话优先级反转**：切号接力时优先采用子进程实时打开的会话（`_last_child_cid`），其次才回退启动参数 `--conversation`，避免用户在 TUI 内执行 `/new` 或 `/resume` 后再次触发接力时被切回旧项目会话；挂起等待（Pause & Wait）期间亦每 250ms 响应外部看板切号指令。

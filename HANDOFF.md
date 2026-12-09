@@ -7,9 +7,9 @@ GitHub：`https://github.com/awu5425/agy-multi.git`（ops 单向同步副本）
 同步范围与状态：Hub 已存在 `main` 及截至 v1.5.5 的版本标签；GitHub 同步本轮未核验，由 ops 确认，不能从 Hub push 成功推断。
 项目文件区：交付物按 ops 指定的项目投递区存放。应用凭据由 ops 授权；secrets 目录、授权名单和实际分发状态本轮未核验。
 共用规则：Hub `_collab.git`《项目接力约定》v1.7（已核对规则仓 commit `4a2e50f`；之后有新指令先核对最新规则）。
-当前负责人 / 状态 / 更新时间：`Antigravity` · 修复跨项目误切会话及 `SessionRunner` 接力 `SIGINT` 误判退出缺陷，全量测试与静态检查通过 · 2026-12-09 10:35 CST (UTC+8)。
-本棒工作台 / 工作分支 / 基准 commit：Linux 开发机的项目工作副本 / `main` / `5a35777`。
-文件清单及验证记录：150 项单测与两条 CI 同等 Ruff 静态检查全量通过，并已更新文档与代码知识图谱（`graphify-out/`）。
+当前负责人 / 状态 / 更新时间：`Antigravity` · 新增无 Mock 真实子进程 `SIGUSR1 / SIGINT` 接力闭环集成测试，全量测试与静态检查通过 · 2026-12-09 10:46 CST (UTC+8)。
+本棒工作台 / 工作分支 / 基准 commit：Linux 开发机的项目工作副本 / `main` / `65aec51`。
+文件清单及验证记录：151 项单测（含真实子进程信号闭环 E2E 测试）与两条 CI 同等 Ruff 静态检查全量通过。
 
 ---
 
@@ -20,6 +20,7 @@ GitHub：`https://github.com/awu5425/agy-multi.git`（ops 单向同步副本）
 - **本地开发入口**：`agy-multi --help` 可确认 CLI；需要看板时使用独立本地环境和显式 `--host 127.0.0.1 --port <空闲端口>`，不触碰 Hub 的常驻服务。
 - **配置如何加载**：项目根 `.env` 不会自动加载。源码默认读取 `~/.config/agy-multi/env`，不存在时回退 `oauth.env`；既有进程环境值优先。模板只是变量清单，真实配置由 ops 经授权注入或放到实际支持的位置。CLI 的 host/port 应显式传参，不能假设模板值一定覆盖 CLI 默认值。
 - **最近验证**：
+  - 2026-12-09（无 Mock 真实子进程接力闭环 E2E 测试）：基准 `65aec51`，Linux / Python 3.12.3，`.venv` 隔离环境；新增 `test_real_subprocess_sigusr1_presence_lock_and_sigint_escalation_e2e` 实跑真实 `/proc/<pid>/fd`、`SIGUSR1`、`SIGINT` 二次升级、`exit 130` 与 SQLite WAL 备份接续。pytest **151 passed / exit 0**，两条 CI 同等 Ruff 检查 exit 0，`gitleaks protect --staged` exit 0。
   - 2026-12-09（`SessionRunner` 接力 `SIGINT` 误判中断修复与 TUI 退出升级）：基准 `5a35777`，Linux / Python 3.12.3，`.venv` 隔离环境；新增 1 项回归用例。pytest **150 passed / exit 0**，两条 CI 同等 Ruff 检查 exit 0，`gitleaks protect --staged` exit 0。
   - 2026-12-09（跨项目误切会话与跨分屏劫持根治）：基准 `901ad68`，Linux / Python 3.12.3，`.venv` 隔离环境；识别 `/presence/<cid>.lock` 常驻会话锁、修正 `SessionRunner` 实时 FD 会话优先级、收紧工作区与分屏 `cwd` 校验、新增 `get_active_profile_sessions()` 与看板多项目会话选择器，新增 4 项回归用例。pytest **149 passed / exit 0**，两条 CI 同等 Ruff 检查 exit 0，`gitleaks protect --staged` exit 0。
   - 2026-12-08（自动接力默认排除隐藏账号 & `agy-multi remove`）：基准 `9842cac`，Linux / Python 3.12.3，`.venv` 隔离环境；新增 2 项回归用例。pytest **145 passed / exit 0**，两条 CI 同等 Ruff 检查 exit 0。
@@ -69,7 +70,7 @@ GitHub：`https://github.com/awu5425/agy-multi.git`（ops 单向同步副本）
 ## 文件清单与结构
 
 - `agy_multi/`：核心模块代码（`cli.py`、`manager.py`、`runner.py`、`server.py`、`usage.py`、`utils.py`）
-- `tests/`：完整自动化回归测试套件（150 个用例）
+- `tests/`：完整自动化回归测试套件（151 个用例）
 - `pyproject.toml`：项目元数据与版本权威位置（v1.6.2）
 - `graphify-out/`：项目代码知识图谱（`GRAPH_REPORT.md`、`graph.json`）
 - `CHANGELOG.md`：Keep a Changelog 格式完整版本历史
