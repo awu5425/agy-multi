@@ -685,6 +685,13 @@ def test_argon_quota_extraction_and_weekly_exhaustion(tmp_path, monkeypatch):
         elif "fetchAvailableModels" in url:
             return MockHTTPResponse({
                 "models": {
+                    "gemini-4-argon": {
+                        "displayName": "Gemini 4 Argon",
+                        "quotaInfo": {
+                            "remainingFraction": 0.941,
+                            "resetTime": "2026-10-30T04:35:29Z",
+                        }
+                    },
                     "gemini-2.5-pro": {
                         "displayName": "Gemini 2.5 Pro",
                         "quotaInfo": {
@@ -1704,6 +1711,341 @@ def test_today_hourly_aggregation_and_dashboard_rendering(tmp_path):
                 assert chk.returncode == 0, f"Script syntax error:\n{chk.stderr}"
             finally:
                 Path(tf_path).unlink(missing_ok=True)
+
+
+def test_api_fallback_claude_55_never_synthesizes_fake_argon(tmp_path, monkeypatch):
+    """When CLI quota fetch falls back to retrieveUserQuotaSummary (which only returns
+    Claude 5.5 without a Gemini or Argon group), a Pro account must NOT fabricate a
+    Gemini 4 Argon bar/group or get misclassified as JIO."""
+    import json
+    import re
+    import shutil
+    import subprocess
+    import tempfile
+    import urllib.request
+    from agy_multi.usage import fetch_official_quota, render_html_dashboard
+
+    pdir = tmp_path / "myway"
+    cli = pdir / ".gemini" / "antigravity-cli"
+    cli.mkdir(parents=True)
+    (cli / "antigravity-oauth-token").write_text(
+        json.dumps({
+            "token": {
+                "access_token": "ya29.test_myway",
+                "refresh_token": "1//refresh",
+                "expiry": "2099-01-01T00:00:00Z",
+            }
+        }),
+        encoding="utf-8",
+    )
+
+    class MockHTTPResponse:
+        def __init__(self, data_dict):
+            self._data = json.dumps(data_dict).encode("utf-8")
+
+        def read(self):
+            return self._data
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+    def mock_urlopen(req, *args, **kwargs):
+        url = req.full_url
+        if "retrieveUserQuotaSummary" in url:
+            return MockHTTPResponse({
+                "groups": [
+                    {
+                        "displayName": "Claude and GPT models",
+                        "description": "Models within this group: Claude Opus 5.5, Claude Sonnet 5.5",
+                        "buckets": [
+                            {"bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 1.0},
+                            {"bucketId": "3p-5h", "window": "5h", "remainingFraction": 1.0},
+                        ],
+                    }
+                ]
+            })
+        if "fetchAvailableModels" in url:
+            return MockHTTPResponse({
+                "models": {
+                    "gemini-3.8-flash-tiered": {
+                        "quotaInfo": {"remainingFraction": 0.85, "resetTime": "2026-12-09T12:00:00Z"}
+                    },
+                    "gemini-4-hydrogen-sonar": {
+                        "quotaInfo": {"remainingFraction": 0.85, "resetTime": "2026-12-09T12:00:00Z"}
+                    },
+                    "claude-opus-5-5-high": {
+                        "displayName": "Claude Opus 5.5 (High)",
+                        "quotaInfo": {"remainingFraction": 1.0, "resetTime": "2026-12-09T12:00:00Z"},
+                    },
+                }
+            })
+        if "loadCodeAssist" in url:
+            return MockHTTPResponse({
+                "paidTier": {"id": "g1-pro-tier", "name": "Google AI Pro"},
+                "currentTier": {"id": "free-tier"},
+            })
+        return MockHTTPResponse({})
+
+    monkeypatch.setattr(urllib.request, "urlopen", mock_urlopen)
+
+    res = fetch_official_quota(pdir)
+    assert res["available"] is True
+    assert res["subscription"]["tier"] == "PRO"
+    assert res["subscription"]["label"] == "Pro"
+    assert res["subscription"].get("variant") is None
+    assert "argon" not in res["groups"]
+    model_ids = [m["id"] for m in res["models"]]
+    assert "gemini-4-argon" not in model_ids
+    assert model_ids == ["gemini-3.8-flash", "claude-models-5-5"]
+    assert res["models"][0]["displayName"] == "Gemini"
+
+    # Frontend fallback must also only emit gemini-4-argon when oq.groups.argon exists
+    html = render_html_dashboard({
+        "accounts": [{
+            "id": "2",
+            "name": "myway",
+            "email": "myway@example.com",
+            "auth": {"is_valid": True},
+            "active_pids": [],
+            "subscription": res["subscription"],
+            "usability": {"code": "READY", "label": "● 可用", "is_usable": True},
+            "official_quota": {"available": True, "groups": res["groups"], "models": []},
+            "stats_5h": {"requests": 0, "total_tokens": 0},
+            "stats_7d": {"requests": 0, "total_tokens": 0},
+            "stats_all": {"requests": 0, "total_tokens": 0},
+            "daily_stats": {},
+        }],
+        "totals": {"stats_5h": {}, "stats_7d": {}, "stats_all": {}},
+    })
+    assert "if (hasArgonGroup) {" in html
+    assert "const is55 =" not in html
+
+    scripts = re.findall(r"<script>(.*?)</script>", html, re.DOTALL)
+    assert len(scripts) >= 1
+    node_bin = shutil.which("node")
+    if node_bin:
+        for script_content in scripts:
+            with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as tf:
+                tf.write(script_content)
+                tf_path = tf.name
+            try:
+                chk = subprocess.run([node_bin, "--check", tf_path], capture_output=True, text=True)
+                assert chk.returncode == 0, f"Script syntax error:\n{chk.stderr}"
+            finally:
+                Path(tf_path).unlink(missing_ok=True)
+
+
+def test_validation_required_circuit_breaker_and_cross_process_cache(tmp_path, monkeypatch):
+    """VALIDATION_REQUIRED from CLI or HTTP 403 must stop all follow-up API calls immediately
+    and persist a cross-process backoff cache shared across server/runner processes."""
+    import io
+    import json
+    import urllib.error
+    import urllib.request
+    import agy_multi.usage as usage_mod
+    from agy_multi.runner import SessionRunner
+
+    usage_mod._QUOTA_CACHE.clear()
+    pdir = tmp_path / "martin"
+    cli = pdir / ".gemini" / "antigravity-cli"
+    cli.mkdir(parents=True)
+    (cli / "antigravity-oauth-token").write_text(
+        json.dumps({
+            "token": {
+                "access_token": "mock-access",
+                "refresh_token": "1//refresh",
+                "expiry": "2099-01-01T00:00:00Z",
+            }
+        }),
+        encoding="utf-8",
+    )
+
+    cli_calls = {"n": 0}
+    http_calls = []
+
+    def fake_cli(_pdir):
+        cli_calls["n"] += 1
+        return {"_validation_required": True}
+
+    def fail_if_called(req, *args, **kwargs):
+        http_calls.append(req.full_url)
+        raise AssertionError(f"Should not call HTTP after CLI VALIDATION_REQUIRED: {req.full_url}")
+
+    monkeypatch.setattr(usage_mod, "_fetch_via_cli", fake_cli)
+    monkeypatch.setattr(urllib.request, "urlopen", fail_if_called)
+
+    res1 = usage_mod.fetch_official_quota(pdir, use_cache=True)
+    assert res1["available"] is False
+    assert res1["validation_required"] is True
+    assert cli_calls["n"] == 1
+    assert http_calls == []
+    assert (cli / usage_mod._QUOTA_DISK_CACHE_FILENAME).is_file()
+
+    # Clear in-memory cache to simulate a separate OS process (e.g. server.py vs agy-multi run)
+    usage_mod._QUOTA_CACHE.clear()
+    res2 = usage_mod.fetch_official_quota(pdir, use_cache=True)
+    assert res2["validation_required"] is True
+    assert cli_calls["n"] == 1  # Still 1: served from cross-process disk backoff cache!
+
+    # Usability must map to VERIFICATION_REQUIRED (never REGION_PENDING) and exclude from relay
+    monkeypatch.setattr(usage_mod, "fetch_official_quota", lambda _p: res2)
+    u = usage_mod.get_profile_usage({
+        "id": "3",
+        "name": "martin",
+        "email": "martin@example.com",
+        "auth": {"is_valid": True},
+        "active_pids": [],
+        "profile_dir": str(pdir),
+    })
+    assert u["usability"]["code"] == "VERIFICATION_REQUIRED"
+    assert u["usability"]["is_usable"] is False
+    assert u["usability"]["is_target_eligible"] is False
+
+    # Also verify HTTP 403 VALIDATION_REQUIRED stops after the very first host (no second-host retry)
+    pdir2 = tmp_path / "myway_403"
+    cli2 = pdir2 / ".gemini" / "antigravity-cli"
+    cli2.mkdir(parents=True)
+    (cli2 / "antigravity-oauth-token").write_text(
+        json.dumps({"token": {"access_token": "ya29.test", "expiry": "2099-01-01T00:00:00Z"}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(usage_mod, "_fetch_via_cli", lambda _p: None)
+    monkeypatch.setattr(usage_mod, "fetch_official_quota", usage_mod.fetch_official_quota)
+    rest_urls = []
+
+    def mock_403(req, *args, **kwargs):
+        rest_urls.append(req.full_url)
+        body = json.dumps({"error": {"code": 403, "message": "Verify your account to continue.", "details": [{"reason": "VALIDATION_REQUIRED"}]}}).encode()
+        raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, io.BytesIO(body))
+
+    monkeypatch.setattr(urllib.request, "urlopen", mock_403)
+    res_403 = usage_mod._fetch_official_quota_locked(
+        pdir2,
+        cli2 / "antigravity-oauth-token",
+        str(pdir2.resolve()),
+        cli2 / usage_mod._QUOTA_DISK_CACHE_FILENAME,
+        True,
+    )
+    assert res_403["validation_required"] is True
+    assert len(rest_urls) == 1  # Stopped immediately on first host, no fallback host / fetchAvailableModels / loadCodeAssist
+
+    # Verify SessionRunner decouples quota polling (180s) from fast local FD/sentinel poll (10s)
+    runner_default = SessionRunner(manager=None)
+    assert runner_default.poll_interval == 10.0
+    assert runner_default.quota_poll_interval == 180.0
+    runner_fast = SessionRunner(manager=None, poll_interval=0.5)
+    assert runner_fast.quota_poll_interval == 0.5
+
+
+def test_cli_quota_skips_redundant_models_and_caches_subscription(tmp_path, monkeypatch):
+    """When _fetch_via_cli returns complete Gemini + Claude groups, skip fetchAvailableModels
+    and reuse cached subscription tier across quota refreshes."""
+    import json
+    import urllib.request
+    import agy_multi.usage as usage_mod
+
+    usage_mod._QUOTA_CACHE.clear()
+    pdir = tmp_path / "myway_fast"
+    cli = pdir / ".gemini" / "antigravity-cli"
+    cli.mkdir(parents=True)
+    (cli / "antigravity-oauth-token").write_text(
+        json.dumps({"token": {"access_token": "ya29.test", "expiry": "2099-01-01T00:00:00Z"}}),
+        encoding="utf-8",
+    )
+
+    cli_calls = {"n": 0}
+    urls_called = []
+
+    def fake_cli(_pdir):
+        cli_calls["n"] += 1
+        return {
+            "groups": [
+                {
+                    "displayName": "Gemini Models",
+                    "description": "Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Orchestrator (Argon)",
+                    "buckets": [
+                        {"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.5},
+                        {"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.8},
+                    ],
+                },
+                {
+                    "displayName": "Claude and GPT models",
+                    "description": "Models within this group: Claude Opus 5.5, Claude Sonnet 5.5",
+                    "buckets": [
+                        {"bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 1.0},
+                        {"bucketId": "3p-5h", "window": "5h", "remainingFraction": 1.0},
+                    ],
+                },
+            ]
+        }
+
+    class MockResp:
+        def __init__(self, obj):
+            self._b = json.dumps(obj).encode()
+
+        def read(self):
+            return self._b
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            pass
+
+    tier_payload = {"paidTier": {"id": "g1-pro-tier", "name": "Google AI Pro"}}
+
+    def mock_urlopen(req, *args, **kwargs):
+        urls_called.append(req.full_url)
+        if "loadCodeAssist" in req.full_url:
+            return MockResp(tier_payload)
+        raise AssertionError(f"Unexpected redundant REST call: {req.full_url}")
+
+    monkeypatch.setattr(usage_mod, "_fetch_via_cli", fake_cli)
+    monkeypatch.setattr(urllib.request, "urlopen", mock_urlopen)
+
+    res1 = usage_mod.fetch_official_quota(pdir, use_cache=True)
+    assert res1["available"] is True
+    assert res1["subscription"]["label"] == "Pro"
+    assert [m["id"] for m in res1["models"]] == ["gemini-models", "claude-models-5-5"]
+    assert cli_calls["n"] == 1
+    assert len(urls_called) == 1 and "loadCodeAssist" in urls_called[0]
+
+    # Expire quota TTL in both memory and disk cache while keeping subscription_ts fresh
+    usage_mod._QUOTA_CACHE.clear()
+    cache_file = cli / usage_mod._QUOTA_DISK_CACHE_FILENAME
+    disk_data = json.loads(cache_file.read_text(encoding="utf-8"))
+    orig_sub_ts = disk_data["subscription_ts"]
+    disk_data["cached_ts"] = 1.0
+    cache_file.write_text(json.dumps(disk_data), encoding="utf-8")
+
+    res2 = usage_mod.fetch_official_quota(pdir, use_cache=True)
+    assert res2["available"] is True
+    assert res2["subscription"]["label"] == "Pro"
+    assert cli_calls["n"] == 2
+    assert len(urls_called) == 1  # No extra loadCodeAssist OR fetchAvailableModels!
+    assert json.loads(cache_file.read_text(encoding="utf-8"))["subscription_ts"] == orig_sub_ts
+
+    # Expire both quota TTL and 6h subscription TTL while memory cache is STILL populated
+    # (regression check: long-running processes must refresh tier instead of extending forever)
+    cache_key = str(pdir.resolve())
+    cached_ts, cached_mtime, backoff_until, _mem_sub_ts, cached_val = usage_mod._QUOTA_CACHE[cache_key]
+    expired_sub_ts = cached_ts - usage_mod._SUBSCRIPTION_CACHE_TTL - 10.0
+    usage_mod._QUOTA_CACHE[cache_key] = (1.0, cached_mtime, backoff_until, expired_sub_ts, cached_val)
+    disk_data = json.loads(cache_file.read_text(encoding="utf-8"))
+    disk_data["cached_ts"] = 1.0
+    disk_data["subscription_ts"] = expired_sub_ts
+    cache_file.write_text(json.dumps(disk_data), encoding="utf-8")
+    tier_payload["paidTier"] = {"id": "g1-ultra-tier", "name": "Google AI Ultra"}
+
+    res3 = usage_mod.fetch_official_quota(pdir, use_cache=True)
+    assert res3["available"] is True
+    assert res3["subscription"]["tier"] == "ULTRA"
+    assert res3["subscription"]["label"].startswith("Ultra")
+    assert cli_calls["n"] == 3
+    assert len(urls_called) == 2 and "loadCodeAssist" in urls_called[1]
 
 
 

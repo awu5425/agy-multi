@@ -27,6 +27,7 @@ from .utils import (
     build_profile_env,
     restore_terminal,
     find_agy_binary,
+    sync_global_gemini_config,
     BOLD, GREEN, YELLOW, RED, CYAN, RESET
 )
 
@@ -44,11 +45,16 @@ class SessionRunner:
         extra_args: Optional[List[str]] = None,
         on_no_target: Optional[str] = None,
         poll_interval: float = 10.0,
+        quota_poll_interval: Optional[float] = None,
     ):
         self.manager = manager
         self.profile_identifier = profile_identifier
         self.extra_args = list(extra_args or [])
         self.poll_interval = poll_interval
+        if quota_poll_interval is None:
+            self.quota_poll_interval = max(poll_interval, 180.0) if poll_interval >= 5.0 else poll_interval
+        else:
+            self.quota_poll_interval = quota_poll_interval
 
         config = self.manager.get_config() if self.manager else {}
         self.min_buffer_pct = float(config.get("min_buffer_pct", 0.0))
@@ -245,6 +251,8 @@ class SessionRunner:
         """Background loop monitoring 5H quota and intervening when buffer is breached."""
         burned_buffer = False
         first_pass = True
+        # _run_loop already checks quota before launch; wait a full quota_poll_interval in normal runs.
+        last_quota_poll_ts = time.monotonic() if self.quota_poll_interval >= 5.0 else 0.0
         while not self._stop_watchdog.is_set():
             # Fast initial FD detection (~0.5s after launch), then poll_interval slices
             wait_secs = min(0.5, self.poll_interval) if first_pass else self.poll_interval
@@ -273,6 +281,11 @@ class SessionRunner:
                 first_pass = False
                 if self.poll_interval > 0.5:
                     continue
+
+            now_mono = time.monotonic()
+            if now_mono - last_quota_poll_ts < self.quota_poll_interval:
+                continue
+            last_quota_poll_ts = now_mono
 
             # Poll official quota
             try:
@@ -423,6 +436,7 @@ class SessionRunner:
 
                 pdir = self.manager.get_profile_dir(curr_profile["name"])
                 self.manager._ensure_profile_links(pdir)
+                sync_global_gemini_config(pdir, self.manager.real_home)
 
                 env = build_profile_env(curr_profile, pdir, self.manager.real_home)
 

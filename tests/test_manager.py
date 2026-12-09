@@ -807,4 +807,71 @@ def test_cmd_add_and_clone_auto_install_shortcuts(tmp_path):
     assert 'run "$@"' in auto_content
 
 
+def test_inherit_preserves_existing_profile_oauth_tokens_and_plugins(tmp_path):
+    """Syncing config into an already logged-in profile must NOT delete its OAuth tokens."""
+    import json
+    from agy_multi.utils import inherit_profile_config, sync_global_gemini_config
 
+    mock_home = tmp_path / "home"
+    host_cfg = mock_home / ".gemini" / "config"
+    host_cli = mock_home / ".gemini" / "antigravity-cli"
+    (host_cfg / "skills" / "demo").mkdir(parents=True)
+    (host_cfg / "skills" / "demo" / "SKILL.md").write_text("# Demo\n", encoding="utf-8")
+    (host_cfg / "plugins" / "agy-fast").mkdir(parents=True)
+    (host_cfg / "plugins" / "agy-fast" / "plugin.json").write_text("{}", encoding="utf-8")
+    host_cli.mkdir(parents=True)
+    (host_cfg / "mcp_config.json").write_text(json.dumps({"mcpServers": {"stitch": {}}}), encoding="utf-8")
+    (host_cfg / "config.json").write_text(json.dumps({
+        "plugins": {"agy-fast": {"enabled": True}},
+        "userSettings": {
+            "theme": "dark",
+            "remoteControlHostname": "host-box",
+            "remoteControlSecret": "host-only-secret",
+        },
+    }), encoding="utf-8")
+    (host_cli / "antigravity-oauth-token").write_text("host-token-must-not-copy", encoding="utf-8")
+
+    mgr = ProfileManager(base_dir=tmp_path / "profiles", real_home=mock_home)
+    mgr.add_profile("existing", "existing@example.com")
+    pdir = mgr.get_profile_dir("existing")
+    own_token = pdir / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+    own_jetski = pdir / ".gemini" / "antigravity-cli" / "jetski-standalone-oauth-token"
+    own_token.write_text("existing-profile-own-token", encoding="utf-8")
+    own_jetski.write_text("existing-profile-jetski-token", encoding="utf-8")
+
+    # Inheriting from host must preserve target's own tokens & keep plugins config
+    mgr.inherit_profile_config("existing", source="host")
+    assert own_token.read_text(encoding="utf-8") == "existing-profile-own-token"
+    assert own_jetski.read_text(encoding="utf-8") == "existing-profile-jetski-token"
+
+    tgt_cfg_data = json.loads((pdir / ".gemini" / "config" / "config.json").read_text(encoding="utf-8"))
+    assert tgt_cfg_data.get("plugins") == {"agy-fast": {"enabled": True}}
+    assert tgt_cfg_data["userSettings"] == {"theme": "dark"}
+    assert "remoteControlSecret" not in tgt_cfg_data["userSettings"]
+
+    # sync_global_gemini_config links shared items and never touches OAuth tokens
+    sync_global_gemini_config(pdir, mock_home)
+    assert own_token.read_text(encoding="utf-8") == "existing-profile-own-token"
+    assert (pdir / ".gemini" / "config" / "skills" / "demo" / "SKILL.md").is_file()
+    assert (pdir / ".gemini" / "config" / "plugins" / "agy-fast" / "plugin.json").is_file()
+
+    # Self-path guard: calling sync_global_gemini_config with profile_dir == real_home must be a no-op
+    (host_cfg / "hooks").mkdir(exist_ok=True)
+    sync_global_gemini_config(mock_home, mock_home)
+    assert (host_cfg / "hooks").is_dir()
+    assert not (host_cfg / "hooks").is_symlink()
+
+    # Cross-linked credential pointing to source must still be unlinked
+    if sys.platform != "win32":
+        cross_pdir = tmp_path / "cross_profile"
+        cross_cli = cross_pdir / ".gemini" / "antigravity-cli"
+        cross_cli.mkdir(parents=True)
+        (cross_cli / "antigravity-oauth-token").symlink_to(host_cli / "antigravity-oauth-token")
+        inherit_profile_config(cross_pdir, mock_home / ".gemini")
+        assert not (cross_cli / "antigravity-oauth-token").exists()
+        assert not (cross_cli / "antigravity-oauth-token").is_symlink()
+
+    # Explicit clean_existing_credentials=True still removes target credential files
+    inherit_profile_config(pdir, mock_home / ".gemini", clean_existing_credentials=True)
+    assert not own_token.exists()
+    assert not own_jetski.exists()

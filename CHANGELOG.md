@@ -19,6 +19,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - 修复 `tests/test_windows.py::test_set_terminal_pane_title` 未隔离 `HC_TERMINAL_ID` / `HERDR_*` 等环境变量导致本地跑测污染当前窗格标题的问题。
 
 ### Fixed
+- **修复 `agy-multi inherit` 同步配置时误删已有已登录 profile 的 OAuth Token 缺陷**:
+  - **保护已有账号登录态**（[utils.py](agy_multi/utils.py)）：`inherit_profile_config()` 新增 `clean_existing_credentials: bool = False` 参数，同步配置到已登录 profile 时不再无条件 `unlink()` 目标自身的 `antigravity-oauth-token` / `jetski-standalone-oauth-token` / `oauth_creds.json` / `google_accounts.json`；同时保留跨源软链凭据强制清理红线（若目标凭据为指向 `source_gemini_dir` 的软链则依然强制移除）。
+  - **保留 `config.json` 中的 `plugins` 开关与启动时共享配置软链**（[utils.py](agy_multi/utils.py)、[runner.py](agy_multi/runner.py)）：`inherit_profile_config()` 继承 `config.json` 时在剥离 `remoteControlHostname`/`remoteControlSecret` 的同时保留 `plugins` 字段；`sync_global_gemini_config()` 在 `SessionRunner` 启动 profile 时按白名单将宿主 `skills` / `plugins` / `hooks` / `mcp_config.json` / `hooks.json` 软链到缺失或空占位路径，绝不触碰凭据文件。
+  - 新增回归测试 `test_inherit_preserves_existing_profile_oauth_tokens_and_plugins`（[test_manager.py](tests/test_manager.py)）覆盖已有 OAuth Token 保留、`plugins` 保留、`sync_global_gemini_config`、跨源凭据软链清理及 `clean_existing_credentials=True` 显式清理。
+- **修复配额轮询过频触发 Google `VALIDATION_REQUIRED` 风控与看板偶发假 `Gemini 4 Argon` 额度条**:
+  - **消除假 Argon 额度条与降级 JIO 误判**（[usage.py](agy_multi/usage.py)）：`_fetch_via_cli` 超时由 `8s` 提至 `12s` 并记录 debug 日志；`has_separate_argon` 移除 `or has_claude_5_5`，仅在真实存在 `groups["argon"]` 或 `raw_models` 含 `argon` 时输出独立 Argon 条；同步保护 Pro 账号在 CLI 降级回退 REST 时不被误判为 `JIO`；前端 `modelsToRender` 回退分支移除 `is55` 启发式伪造，仅在真实存在 `oq.groups.argon` 时渲染 Argon 条。
+  - **配额拉取降频、跨进程共享缓存与去冗余调用**（[usage.py](agy_multi/usage.py)、[runner.py](agy_multi/runner.py)）：`_QUOTA_CACHE_TTL` 由 `30s` 提至 `180s`，并以 `0600` 原子写入 `.agy_multi_quota_cache.json` 实现 `server.py` / `agy-multi run` / `agy-multi usage` 跨进程共享缓存与退避状态；增加按账号 single-flight 锁并将 `get_all_usage` 并发上限由 `8` 降至 `2`；CLI 已返回完整 Gemini + Claude 分组时跳过冗余 `fetchAvailableModels`，订阅等级 `loadCodeAssist` 缓存 `6h`；`SessionRunner` 拆出 `quota_poll_interval=180s`（保持 `10s` 本地 FD/标题/接力检测）；Web 看板自动刷新由 `15s` 改为 `60s`（`visibilitychange` 30s 内节流）。
+  - **`VALIDATION_REQUIRED` / `429` 熔断退避**（[usage.py](agy_multi/usage.py)）：CLI 或 REST `403` 命中 `VALIDATION_REQUIRED` / `Verify your account` 时立即中止所有后续 host/endpoint 请求，写入跨进程 `10 分钟` 退避（HTTP `429` 退避 `5 分钟`，重新登录刷新 token 文件 mtime 后自动解除），并在 `get_profile_usage` 映射为 `VERIFICATION_REQUIRED`（不误判为 `REGION_PENDING`，且排除出自动接力目标）。
+  - 新增 3 项回归测试（[test_usage.py](tests/test_usage.py)）覆盖 API 降级无假 Argon、`VALIDATION_REQUIRED` 熔断与跨进程磁盘退避、CLI 去冗余与订阅缓存以及 `SessionRunner.quota_poll_interval` 解耦。
 - **修复 `SessionRunner` 手动/自动接力时误将子进程 `SIGINT` 退出当作用户 `Ctrl+C` 中断接力的缺陷**:
   - [runner.py](agy_multi/runner.py) 仅在 `not self._relay_requested` 时将子进程 `130 / -SIGINT / 143 / -SIGTERM` 退出码判定为用户主动中断，避免看板手动切号或看门狗触发 `_interrupt_child()` 后接力被直接终止退出。
   - `_interrupt_child()` 在 Unix 下向子进程发送首个 `SIGINT` 后增加非阻塞守护定时器升级（1.5s 未退补发第二次 `SIGINT`，再 1.5s 未退发 `SIGTERM`），防止 `agy` 停在交互 TUI 提示符吞掉单次 `SIGINT` 导致切号卡死。

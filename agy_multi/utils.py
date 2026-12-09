@@ -598,6 +598,7 @@ def inherit_profile_config(
     inherit_settings: bool = True,
     inherit_hooks: bool = True,
     copy_mode: bool = False,
+    clean_existing_credentials: bool = False,
 ) -> Dict[str, Any]:
     """
     Safely inherits or clones non-credential configuration from source_gemini_dir
@@ -644,6 +645,8 @@ def inherit_profile_config(
         for src_skills in src_skills_dirs:
             if src_skills.is_dir() and any(src_skills.iterdir()):
                 dst_skills = target_cfg / "skills"
+                if dst_skills.is_dir() and not is_link_or_junction(dst_skills) and not any(dst_skills.iterdir()):
+                    dst_skills.rmdir()
                 if not dst_skills.exists() and not is_link_or_junction(dst_skills):
                     if copy_mode or is_link_or_junction(src_skills):
                         shutil.copytree(src_skills.resolve(), dst_skills, symlinks=True, ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc"))
@@ -666,6 +669,8 @@ def inherit_profile_config(
         for src_plugins in src_plugins_dirs:
             if src_plugins.is_dir() and any(src_plugins.iterdir()):
                 dst_plugins = target_cfg / "plugins"
+                if dst_plugins.is_dir() and not is_link_or_junction(dst_plugins) and not any(dst_plugins.iterdir()):
+                    dst_plugins.rmdir()
                 if not dst_plugins.exists() and not is_link_or_junction(dst_plugins):
                     if copy_mode or is_link_or_junction(src_plugins):
                         shutil.copytree(src_plugins.resolve(), dst_plugins, symlinks=True, ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc"))
@@ -732,8 +737,11 @@ def inherit_profile_config(
                 cdata = json.load(f)
             u_settings = cdata.get("userSettings", {})
             sanitized_u = {k: v for k, v in u_settings.items() if k not in ("remoteControlHostname", "remoteControlSecret")}
+            out_cfg: Dict[str, Any] = {"userSettings": sanitized_u}
+            if inherit_plugins and isinstance(cdata.get("plugins"), dict):
+                out_cfg["plugins"] = cdata["plugins"]
             with open(dst_cfg_json, "w", encoding="utf-8") as f:
-                json.dump({"userSettings": sanitized_u}, f, indent=2, ensure_ascii=False)
+                json.dump(out_cfg, f, indent=2, ensure_ascii=False)
             dst_cfg_json.chmod(0o600)
             report["copied_items"].append("config.json")
         except Exception:
@@ -761,7 +769,9 @@ def inherit_profile_config(
                 except Exception:
                     pass
 
-    # 7. Red-line Security Check: strictly ensure no sensitive credentials exist
+    # 7. Red-line Security Check: never copy or cross-link source credentials,
+    #    while preserving an existing profile's own OAuth token files unless
+    #    clean_existing_credentials=True is explicitly requested.
     prohibited_files = [
         target_cli / "antigravity-oauth-token",
         target_gemini / "jetski-standalone-oauth-token",
@@ -769,8 +779,21 @@ def inherit_profile_config(
         target_cli / "oauth_creds.json",
         target_cli / "google_accounts.json",
     ]
+    resolved_src_gemini = source_gemini_dir.resolve()
     for p_file in prohibited_files:
-        if p_file.exists():
+        if not p_file.exists() and not is_link_or_junction(p_file):
+            continue
+        is_cross_linked_to_source = False
+        if is_link_or_junction(p_file):
+            try:
+                resolved_target = p_file.resolve()
+                is_cross_linked_to_source = (
+                    resolved_target == resolved_src_gemini
+                    or resolved_src_gemini in resolved_target.parents
+                )
+            except OSError:
+                is_cross_linked_to_source = True
+        if clean_existing_credentials or is_cross_linked_to_source:
             try:
                 p_file.unlink()
             except OSError:
@@ -820,6 +843,37 @@ def sync_profile_environment(profile_dir: Path, real_home: Path) -> None:
             shutil.copy2(real_settings, dest_settings)
         except Exception:
             pass
+
+
+SHARED_GEMINI_CONFIG_ITEMS = ("skills", "plugins", "hooks", "mcp_config.json", "hooks.json")
+
+
+def sync_global_gemini_config(profile_dir: Path, real_home: Path) -> None:
+    """Links host ~/.gemini/config shared assets into a profile when missing or empty stub."""
+    src_cfg = real_home / ".gemini" / "config"
+    dst_cfg = profile_dir / ".gemini" / "config"
+    if not src_cfg.is_dir():
+        return
+    try:
+        dst_cfg.mkdir(parents=True, exist_ok=True)
+        if src_cfg.resolve() == dst_cfg.resolve():
+            return
+    except OSError:
+        return
+    for name in SHARED_GEMINI_CONFIG_ITEMS:
+        src = src_cfg / name
+        dst = dst_cfg / name
+        try:
+            if not src.exists() or is_link_or_junction(dst):
+                continue
+            if dst.is_dir() and not any(dst.iterdir()):
+                dst.rmdir()
+            elif dst.is_file() and dst.stat().st_size == 0:
+                dst.unlink()
+            if not dst.exists() and not is_link_or_junction(dst):
+                create_cross_platform_link(src, dst, copy_fallback=True)
+        except OSError:
+            continue
 
 
 def get_profile_active_pids(profile_dir: Path) -> List[int]:

@@ -358,8 +358,14 @@ _MISSING_OAUTH_CREDS_REASON = (
 
 
 _QUOTA_CACHE_LOCK = threading.Lock()
-_QUOTA_CACHE: Dict[str, tuple[float, float, Dict[str, Any]]] = {}
-_QUOTA_CACHE_TTL = 30.0  # seconds
+_QUOTA_CACHE: Dict[str, tuple[float, float, float, float, Dict[str, Any]]] = {}
+_QUOTA_FETCH_LOCKS_GUARD = threading.Lock()
+_QUOTA_FETCH_LOCKS: Dict[str, threading.Lock] = {}
+_QUOTA_CACHE_TTL = 180.0          # seconds (3 min; avoids hammering Google anti-abuse)
+_SUBSCRIPTION_CACHE_TTL = 21600.0 # seconds (6 hours for tier)
+_VALIDATION_BACKOFF_TTL = 600.0   # seconds (10 min circuit breaker on VALIDATION_REQUIRED)
+_RATE_LIMIT_BACKOFF_TTL = 300.0   # seconds (5 min backoff on HTTP 429)
+_QUOTA_DISK_CACHE_FILENAME = ".agy_multi_quota_cache.json"
 
 # Incremental mtime+size cache for parsed conversation SQLite files (including -wal)
 _CONVO_DB_CACHE_LOCK = threading.Lock()
@@ -797,6 +803,58 @@ def scan_conversations_dir(
     }
 
 
+def _get_quota_fetch_lock(cache_key: str) -> threading.Lock:
+    with _QUOTA_FETCH_LOCKS_GUARD:
+        lock = _QUOTA_FETCH_LOCKS.get(cache_key)
+        if lock is None:
+            lock = threading.Lock()
+            _QUOTA_FETCH_LOCKS[cache_key] = lock
+        return lock
+
+
+def _is_validation_required_text(text: str) -> bool:
+    lower = (text or "").lower()
+    return (
+        "validation_required" in lower
+        or "verify your account" in lower
+        or "verification required" in lower
+    )
+
+
+def _read_quota_disk_cache(cache_file: Path) -> Optional[Dict[str, Any]]:
+    if not cache_file.is_file():
+        return None
+    try:
+        data = json.loads(cache_file.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _write_quota_disk_cache(
+    cache_file: Path,
+    *,
+    cached_ts: float,
+    token_mtime: float,
+    backoff_until: float,
+    quota: Dict[str, Any],
+    subscription: Optional[Dict[str, Any]] = None,
+    subscription_ts: float = 0.0,
+) -> None:
+    try:
+        payload = {
+            "cached_ts": cached_ts,
+            "token_mtime": token_mtime,
+            "backoff_until": backoff_until,
+            "subscription": subscription,
+            "subscription_ts": subscription_ts,
+            "quota": quota,
+        }
+        secure_write_json(cache_file, payload, mode=0o600)
+    except Exception:
+        pass
+
+
 def _fetch_via_cli(profile_dir: Path) -> Optional[Dict[str, Any]]:
     """
     Fetches real-time quota data directly via official `agy --output-format json -p "/usage"`.
@@ -822,19 +880,25 @@ def _fetch_via_cli(profile_dir: Path) -> Optional[Dict[str, Any]]:
             env=env,
             capture_output=True,
             text=True,
-            timeout=8,
+            timeout=12,
         )
         if cp.returncode == 0 and cp.stdout:
             out_obj = json.loads(cp.stdout)
             data = out_obj.get("command", {}).get("data", {})
             if isinstance(data.get("groups"), list) and data["groups"]:
                 return data
-    except Exception:
-        pass
+        else:
+            combined = f"{cp.stderr or ''}\n{cp.stdout or ''}"
+            if _is_validation_required_text(combined):
+                logger.warning("_fetch_via_cli hit VALIDATION_REQUIRED for %s; backing off", profile_dir.name)
+                return {"_validation_required": True}
+            logger.debug("_fetch_via_cli returned rc=%s for %s", cp.returncode, profile_dir.name)
+    except Exception as exc:
+        logger.debug("_fetch_via_cli failed for %s: %s", profile_dir.name, exc)
     return None
 
 
-def fetch_official_quota(profile_dir: Path, use_cache: bool = True) -> Dict[str, Any]:
+def fetch_official_quota(profile_dir: Path, use_cache: Optional[bool] = None) -> Dict[str, Any]:
     """
     Fetches real-time official model quota from Google Antigravity prediction service:
     POST https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary
@@ -844,19 +908,68 @@ def fetch_official_quota(profile_dir: Path, use_cache: bool = True) -> Dict[str,
     if not token_file.is_file():
         return {"available": False, "reason": "未登录 (无 Token)"}
 
-    if "PYTEST_CURRENT_TEST" in os.environ or "pytest" in sys.modules:
-        use_cache = False
+    if use_cache is None:
+        use_cache = not ("PYTEST_CURRENT_TEST" in os.environ or "pytest" in sys.modules)
 
     cache_key = str(profile_dir.resolve())
+    cache_file = token_file.parent / _QUOTA_DISK_CACHE_FILENAME
+
+    # Single-flight per profile so concurrent callers share cache and backoff instead of thundering-herding Google.
+    with _get_quota_fetch_lock(cache_key):
+        return _fetch_official_quota_locked(profile_dir, token_file, cache_key, cache_file, use_cache)
+
+
+def _fetch_official_quota_locked(
+    profile_dir: Path,
+    token_file: Path,
+    cache_key: str,
+    cache_file: Path,
+    use_cache: bool,
+) -> Dict[str, Any]:
     token_mtime = token_file.stat().st_mtime if token_file.is_file() else 0.0
     now = time.time()
+    cached_sub: Optional[Dict[str, Any]] = None
+    cached_sub_ts: float = 0.0
+
     if use_cache:
         with _QUOTA_CACHE_LOCK:
             cached = _QUOTA_CACHE.get(cache_key)
             if cached is not None:
-                cached_ts, cached_mtime, cached_val = cached
-                if (now - cached_ts < _QUOTA_CACHE_TTL) and (token_mtime == cached_mtime):
-                    return cached_val
+                cached_ts, cached_mtime, backoff_until, mem_sub_ts, cached_val = cached
+                if token_mtime == cached_mtime:
+                    if backoff_until > now or (now - cached_ts < _QUOTA_CACHE_TTL):
+                        return cached_val
+                    prev_sub = cached_val.get("subscription")
+                    if (
+                        isinstance(prev_sub, dict)
+                        and prev_sub.get("tier")
+                        and (now - mem_sub_ts < _SUBSCRIPTION_CACHE_TTL)
+                    ):
+                        cached_sub = prev_sub
+                        cached_sub_ts = mem_sub_ts
+
+        disk = _read_quota_disk_cache(cache_file)
+        if disk is not None:
+            disk_mtime = float(disk.get("token_mtime") or 0.0)
+            disk_ts = float(disk.get("cached_ts") or 0.0)
+            disk_backoff = float(disk.get("backoff_until") or 0.0)
+            disk_quota = disk.get("quota")
+            disk_sub = disk.get("subscription")
+            disk_sub_ts = float(disk.get("subscription_ts") or 0.0)
+            if (
+                disk_mtime == token_mtime
+                and isinstance(disk_sub, dict)
+                and disk_sub.get("tier")
+                and (now - disk_sub_ts < _SUBSCRIPTION_CACHE_TTL)
+                and disk_sub_ts > cached_sub_ts
+            ):
+                cached_sub = disk_sub
+                cached_sub_ts = disk_sub_ts
+            if disk_mtime == token_mtime and isinstance(disk_quota, dict):
+                if disk_backoff > now or (now - disk_ts < _QUOTA_CACHE_TTL):
+                    with _QUOTA_CACHE_LOCK:
+                        _QUOTA_CACHE[cache_key] = (disk_ts, disk_mtime, disk_backoff, disk_sub_ts, disk_quota)
+                    return disk_quota
 
     try:
         with open(token_file, "r", encoding="utf-8") as f:
@@ -868,9 +981,13 @@ def fetch_official_quota(profile_dir: Path, use_cache: bool = True) -> Dict[str,
     access_token = token_obj.get("access_token")
     refresh_token = token_obj.get("refresh_token")
 
+    api_state: Dict[str, Any] = {"validation_required": False, "rate_limited": False}
+
     def call_api(tok: str, endpoint: str = "retrieveUserQuotaSummary") -> Optional[Dict[str, Any]]:
         # daily-cloudcode-pa.googleapis.com is the prediction backend used by Antigravity CLI
         # that tracks real-time 5H and weekly usage buckets as well as per-model quotas.
+        if api_state["validation_required"] or api_state["rate_limited"]:
+            return None
         for host in ["daily-cloudcode-pa.googleapis.com", "cloudcode-pa.googleapis.com"]:
             try:
                 req = urllib.request.Request(
@@ -888,12 +1005,65 @@ def fetch_official_quota(profile_dir: Path, use_cache: bool = True) -> Dict[str,
                 if e.code == 401:
                     logger.debug("Quota API %s/%s returned 401 for %s", host, endpoint, profile_dir.name)
                     return None
+                err_body = ""
+                try:
+                    err_body = e.read().decode("utf-8", errors="ignore")
+                except Exception:
+                    pass
+                if e.code == 403 and _is_validation_required_text(err_body):
+                    api_state["validation_required"] = True
+                    logger.warning(
+                        "Quota API %s/%s hit VALIDATION_REQUIRED for %s; circuit-breaking",
+                        host, endpoint, profile_dir.name,
+                    )
+                    return None
+                if e.code == 429:
+                    api_state["rate_limited"] = True
+                    logger.warning(
+                        "Quota API %s/%s returned HTTP 429 for %s; backing off",
+                        host, endpoint, profile_dir.name,
+                    )
+                    return None
                 logger.warning("Quota API %s/%s failed with HTTP %s for %s", host, endpoint, e.code, profile_dir.name)
                 continue
             except Exception as exc:
                 logger.warning("Quota API %s/%s error for %s: %s", host, endpoint, profile_dir.name, exc)
                 continue
         return None
+
+    def _record_backoff(kind: str) -> Dict[str, Any]:
+        ttl = _VALIDATION_BACKOFF_TTL if kind == "validation" else _RATE_LIMIT_BACKOFF_TTL
+        backoff_until = now + ttl
+        mins = max(1, int(ttl // 60))
+        if kind == "validation":
+            result = {
+                "available": False,
+                "validation_required": True,
+                "backoff_until": backoff_until,
+                "reason": f"Google 触发账号安全验证 (VALIDATION_REQUIRED)，已自动暂停后台轮询 {mins} 分钟",
+            }
+        else:
+            result = {
+                "available": False,
+                "rate_limited": True,
+                "backoff_until": backoff_until,
+                "reason": f"配额查询触发频率限制 (HTTP 429)，已自动暂停后台轮询 {mins} 分钟",
+            }
+        if cached_sub is not None:
+            result["subscription"] = cached_sub
+        if use_cache:
+            with _QUOTA_CACHE_LOCK:
+                _QUOTA_CACHE[cache_key] = (now, token_mtime, backoff_until, cached_sub_ts, result)
+            _write_quota_disk_cache(
+                cache_file,
+                cached_ts=now,
+                token_mtime=token_mtime,
+                backoff_until=backoff_until,
+                quota=result,
+                subscription=cached_sub,
+                subscription_ts=cached_sub_ts,
+            )
+        return result
 
     is_token_expired = False
     if token_obj.get("expiry"):
@@ -935,6 +1105,7 @@ def fetch_official_quota(profile_dir: Path, use_cache: bool = True) -> Dict[str,
                     auth_data["token"] = token_obj
                     try:
                         secure_write_json(token_file, auth_data, mode=0o600)
+                        token_mtime = token_file.stat().st_mtime
                     except Exception:
                         pass
         except urllib.error.HTTPError as e:
@@ -952,12 +1123,34 @@ def fetch_official_quota(profile_dir: Path, use_cache: bool = True) -> Dict[str,
     if not active_token:
         return {"available": False, "reason": "无法获取配额数据 (无可用 Access Token)"}
 
-    # Query both aggregate quota summary and available individual model quotas
-    # Prefer official CLI output for full official fidelity (including dedicated Argon quota bucket)
-    summary_data = _fetch_via_cli(profile_dir)
+    # Query official CLI first for full official fidelity (including merged/dedicated Gemini groups).
+    # If CLI hits VALIDATION_REQUIRED, circuit-break immediately instead of hammering raw REST endpoints.
+    cli_summary = _fetch_via_cli(profile_dir)
+    if isinstance(cli_summary, dict) and cli_summary.get("_validation_required"):
+        return _record_backoff("validation")
+
+    summary_from_cli = bool(cli_summary)
+    summary_data = cli_summary
     if summary_data is None:
         summary_data = call_api(active_token, "retrieveUserQuotaSummary")
-    models_data = call_api(active_token, "fetchAvailableModels")
+        if api_state["validation_required"]:
+            return _record_backoff("validation")
+        if api_state["rate_limited"]:
+            return _record_backoff("rate_limit")
+
+    # Skip redundant naked-urllib fetchAvailableModels when CLI already returned full Gemini + 3P groups
+    cli_has_gemini_and_3p = False
+    if summary_from_cli and isinstance(summary_data, dict) and isinstance(summary_data.get("groups"), list):
+        g_names = [str(g.get("displayName") or g.get("name", "")).lower() for g in summary_data["groups"]]
+        cli_has_gemini_and_3p = any("gemini" in n and "argon" not in n for n in g_names) and any(
+            "claude" in n or "gpt" in n for n in g_names
+        )
+
+    models_data = None if cli_has_gemini_and_3p else call_api(active_token, "fetchAvailableModels")
+    if api_state["validation_required"]:
+        return _record_backoff("validation")
+    if api_state["rate_limited"]:
+        return _record_backoff("rate_limit")
 
     if not summary_data and not models_data:
         return {"available": False, "reason": "无法获取配额数据"}
@@ -1006,7 +1199,13 @@ def fetch_official_quota(profile_dir: Path, use_cache: bool = True) -> Dict[str,
                 }
             res["groups"][g_key] = g_info
 
-    subscription = fetch_subscription(active_token or "")
+    if use_cache and cached_sub is not None and cached_sub.get("tier"):
+        subscription = dict(cached_sub)
+    else:
+        subscription = fetch_subscription(active_token or "")
+        if isinstance(subscription, dict) and subscription.get("tier"):
+            cached_sub = dict(subscription)
+            cached_sub_ts = now
 
     # 2. Parse granular per-model quotas
     raw_models = (models_data or {}).get("models", {})
@@ -1027,6 +1226,11 @@ def fetch_official_quota(profile_dir: Path, use_cache: bool = True) -> Dict[str,
             and pname in ("panya", "martin", "biif", "agy-1", "agy-3", "agy-4", "agy-5", "1", "3", "4", "5")
         )
     )
+    has_gemini_4_models = (
+        "neon" in g_desc_lower
+        or "hydrogen" in g_desc_lower
+        or any("gemini-4-" in k for k in raw_models)
+    )
     has_dedicated_argon_group = "argon" in res.get("groups", {})
     has_shared_gemini_pool = (
         not has_dedicated_argon_group
@@ -1042,10 +1246,15 @@ def fetch_official_quota(profile_dir: Path, use_cache: bool = True) -> Dict[str,
         and (
             has_dedicated_argon_group
             or any("argon" in k for k in raw_models)
-            or has_claude_5_5
         )
     )
-    if sub_tier == "PRO" and not has_separate_argon and not has_shared_gemini_pool:
+    if (
+        sub_tier == "PRO"
+        and not has_separate_argon
+        and not has_shared_gemini_pool
+        and not has_claude_5_5
+        and not has_gemini_4_models
+    ):
         subscription = dict(subscription)
         subscription["label"] = "JIO"
         subscription["variant"] = "JIO"
@@ -1142,8 +1351,8 @@ def fetch_official_quota(profile_dir: Path, use_cache: bool = True) -> Dict[str,
 
         is_general_gemini_pool = bool(
             has_separate_argon
-            or "neon" in g_desc_lower
-            or "hydrogen" in g_desc_lower
+            or has_gemini_4_models
+            or has_claude_5_5
             or (sub_tier == "PRO" and (subscription or {}).get("variant") != "JIO")
         )
         flash_display_name = (
@@ -1489,8 +1698,23 @@ def fetch_official_quota(profile_dir: Path, use_cache: bool = True) -> Dict[str,
     res["subscription"] = subscription
 
     if res.get("available") and use_cache:
+        sub_to_store = subscription if (isinstance(subscription, dict) and subscription.get("tier")) else cached_sub
+        sub_ts_to_store = (
+            cached_sub_ts
+            if (sub_to_store is not None and cached_sub_ts > 0.0)
+            else (now if sub_to_store is not None else 0.0)
+        )
         with _QUOTA_CACHE_LOCK:
-            _QUOTA_CACHE[cache_key] = (now, token_mtime, res)
+            _QUOTA_CACHE[cache_key] = (now, token_mtime, 0.0, sub_ts_to_store, res)
+        _write_quota_disk_cache(
+            cache_file,
+            cached_ts=now,
+            token_mtime=token_mtime,
+            backoff_until=0.0,
+            quota=res,
+            subscription=sub_to_store,
+            subscription_ts=sub_ts_to_store,
+        )
 
     return res
 
@@ -1682,11 +1906,15 @@ def get_profile_usage(profile: Dict[str, Any], current_ts: Optional[float] = Non
 
     oq_reason = str(official_quota.get("reason", ""))
     oq_reason_lower = oq_reason.lower()
+    is_validation_required = bool(official_quota.get("validation_required"))
     is_region = (
-        profile.get("region_restricted")
-        or "地区" in profile.get("description", "")
-        or "region" in oq_reason_lower
-        or "403" in oq_reason
+        not is_validation_required
+        and (
+            profile.get("region_restricted")
+            or "地区" in profile.get("description", "")
+            or "region" in oq_reason_lower
+            or "403" in oq_reason
+        )
     )
 
     is_target_eligible = True
@@ -1712,6 +1940,16 @@ def get_profile_usage(profile: Dict[str, Any], current_ts: Optional[float] = Non
         }
         is_target_eligible = False
         target_ineligible_reason = "Google 账号地区受限"
+    elif is_validation_required:
+        usability = {
+            "code": "VERIFICATION_REQUIRED",
+            "label": "⚠️ 需账号验证",
+            "badge_class": "status-pending",
+            "is_usable": False,
+            "reason": oq_reason or "Google 触发账号安全验证 (VALIDATION_REQUIRED)，已自动暂停后台轮询",
+        }
+        is_target_eligible = False
+        target_ineligible_reason = "账号需安全验证 (已退避)"
     elif token_is_expired or (not official_quota.get("available") and ("过期" in oq_reason or "expired" in oq_reason_lower or "invalid_grant" in oq_reason_lower)):
         usability = {
             "code": "TOKEN_EXPIRED",
@@ -2223,7 +2461,8 @@ def get_all_usage(
     local_totals_today_hourly = _init_today_hourly(current_ts)
 
     if profiles:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(profiles))) as ex:
+        # Cap concurrency to 2 so cold quota fetches don't burst all Google accounts simultaneously from one IP.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(2, len(profiles))) as ex:
             futs = [ex.submit(get_profile_usage, p, current_ts, min_buffer_pct) for p in profiles]
             raw_usages = [f.result() for f in futs]
     else:
@@ -4145,7 +4384,7 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
         <div class="badge-live" id="live-badge" title="Click to pause/resume auto-refresh" onclick="toggleAutoRefresh()" style="cursor:pointer;user-select:none">
           <span class="dot"></span>
           <span id="txt-live">实时监控中</span>
-          <span id="txt-refresh-timer" class="mono" style="font-size:0.6875rem;opacity:0.8;margin-left:2px">(15s)</span>
+          <span id="txt-refresh-timer" class="mono" style="font-size:0.6875rem;opacity:0.8;margin-left:2px">(60s)</span>
         </div>
         <button class="btn" id="lang-btn" onclick="toggleLang()" style="display:inline-flex;align-items:center;gap:6px">
           <span>🌐</span>
@@ -5324,22 +5563,75 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
           const subObjFallback = acc.subscription || {{}};
           const gDescLower = ((gGroup && gGroup.description) || '').toLowerCase();
           const cDescLower = ((cGroup && cGroup.description) || '').toLowerCase();
-          const hasArgonGroup = !!(oq.groups && oq.groups.argon);
-          const isSharedGeminiPool = !hasArgonGroup && (
-            gDescLower.includes('carbon') || gDescLower.includes('argon') || subObjFallback.tier === 'ULTRA'
-          );
+          const aGroup = (oq.groups && oq.groups.argon) ? oq.groups.argon : null;
+          const hasArgonGroup = !!aGroup;
           const isSharedClaude55 = cDescLower.includes('5.5');
-          const is55 = !isSharedGeminiPool && (
-            hasArgonGroup
-            || (subObjFallback.tier === 'PRO' && subObjFallback.variant !== 'JIO' && String(subObjFallback.label || '').toUpperCase() !== 'JIO')
+          const isNonJioPro = subObjFallback.tier === 'PRO'
+            && subObjFallback.variant !== 'JIO'
+            && String(subObjFallback.label || '').toUpperCase() !== 'JIO';
+          const isSharedGeminiPool = !hasArgonGroup && (
+            gDescLower.includes('carbon')
+            || gDescLower.includes('argon')
             || gDescLower.includes('neon')
             || gDescLower.includes('hydrogen')
-            || acc.id == 1 || acc.id == 3 || acc.id == 4 || acc.id == 5
-            || acc.name === 'panya' || acc.name === 'martin' || acc.name === 'biif'
-            || acc.name === 'agy-1' || acc.name === 'agy-3' || acc.name === 'agy-4' || acc.name === 'agy-5'
+            || subObjFallback.tier === 'ULTRA'
+            || isNonJioPro
+            || isSharedClaude55
           );
           const defWkTs = (cWk && cWk.resetTs) ? cWk.resetTs : ((gWk && gWk.resetTs) ? gWk.resetTs : 0);
-          if (isSharedGeminiPool) {{
+          if (hasArgonGroup) {{
+            const aBuckets = aGroup.buckets || {{}};
+            const aWk = aBuckets['gemini-argon-wtu-weekly']
+              || Object.values(aBuckets).find(b => b && (String(b.window || '').toLowerCase() === 'weekly' || String(b.bucketId || '').toLowerCase().includes('weekly')))
+              || null;
+            const argonWkPct = aWk && aWk.remainingPct !== undefined ? Math.round(aWk.remainingPct) : (gWk ? pctWkInt : 100);
+            const argonWkTs = (aWk && aWk.resetTs) ? aWk.resetTs : defWkTs;
+            modelsToRender = [
+              {{
+                id: 'gemini-4-argon',
+                displayName: 'Gemini 4 Argon',
+                provider: 'Google Gemini',
+                providerCode: 'gemini',
+                sortOrder: 1,
+                has5h: false,
+                hasWeekly: true,
+                remainingWkPct: argonWkPct,
+                resetWkTs: argonWkTs,
+                tagTitle: 'New',
+                supportsThinking: true
+              }},
+              {{
+                id: 'gemini-3.8-flash',
+                displayName: 'Gemini',
+                provider: 'Google Gemini',
+                providerCode: 'gemini',
+                sortOrder: 2,
+                has5h: true,
+                hasWeekly: true,
+                remainingWkPct: (gWk ? pctWkInt : 100),
+                resetWkTs: defWkTs,
+                remaining5hPct: (g5h ? pct5hInt : 100),
+                reset5hTs: (g5h ? g5h.resetTs : 0),
+                tagDescription: (gGroup && gGroup.description) || 'Models within this group: Gemini 4 Neon, Gemini 4 Hydrogen, Orchestrator (Neon), Gemini 3.8 Flash',
+                supportsThinking: true
+              }},
+              {{
+                id: isSharedClaude55 ? 'claude-models-5-5' : 'claude-models-4-6',
+                displayName: isSharedClaude55 ? 'Claude Models (Opus 5.5 / Sonnet 5.5)' : 'Claude Models (Opus 4.6 / Sonnet 4.6)',
+                provider: 'Anthropic Claude',
+                providerCode: 'anthropic',
+                sortOrder: 3,
+                has5h: true,
+                hasWeekly: true,
+                remainingWkPct: (cWk ? pctClaudeWkInt : 0),
+                resetWkTs: (cWk ? cWk.resetTs : defWkTs),
+                remaining5hPct: (c5h ? pctClaude5hInt : 0),
+                reset5hTs: (c5h ? c5h.resetTs : 0),
+                tagTitle: isSharedClaude55 ? 'New' : null,
+                supportsThinking: true
+              }}
+            ];
+          }} else if (isSharedGeminiPool) {{
             modelsToRender = [
               {{
                 id: 'gemini-models',
@@ -5370,52 +5662,6 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
                 remaining5hPct: (c5h ? pctClaude5hInt : 0),
                 reset5hTs: (c5h ? c5h.resetTs : 0),
                 tagTitle: isSharedClaude55 ? 'New' : null,
-                supportsThinking: true
-              }}
-            ];
-          }} else if (is55) {{
-            modelsToRender = [
-              {{
-                id: 'gemini-4-argon',
-                displayName: 'Gemini 4 Argon',
-                provider: 'Google Gemini',
-                providerCode: 'gemini',
-                sortOrder: 1,
-                has5h: false,
-                hasWeekly: true,
-                remainingWkPct: (gWk ? pctWkInt : 100),
-                resetWkTs: defWkTs,
-                tagTitle: 'New',
-                supportsThinking: true
-              }},
-              {{
-                id: 'gemini-3.8-flash',
-                displayName: 'Gemini',
-                provider: 'Google Gemini',
-                providerCode: 'gemini',
-                sortOrder: 2,
-                has5h: true,
-                hasWeekly: true,
-                remainingWkPct: (gWk ? pctWkInt : 100),
-                resetWkTs: defWkTs,
-                remaining5hPct: (g5h ? pct5hInt : 100),
-                reset5hTs: (g5h ? g5h.resetTs : 0),
-                tagDescription: (gGroup && gGroup.description) || 'Models within this group: Gemini 4 Neon, Gemini 4 Hydrogen, Orchestrator (Neon), Gemini 3.8 Flash',
-                supportsThinking: true
-              }},
-              {{
-                id: 'claude-models-5-5',
-                displayName: 'Claude Models (Opus 5.5 / Sonnet 5.5)',
-                provider: 'Anthropic Claude',
-                providerCode: 'anthropic',
-                sortOrder: 3,
-                has5h: true,
-                hasWeekly: true,
-                remainingWkPct: (cWk ? pctClaudeWkInt : 0),
-                resetWkTs: (cWk ? cWk.resetTs : defWkTs),
-                remaining5hPct: (c5h ? pctClaude5hInt : 0),
-                reset5hTs: (c5h ? c5h.resetTs : 0),
-                tagTitle: 'New',
                 supportsThinking: true
               }}
             ];
@@ -7170,8 +7416,10 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
     // ==========================================
     // Real-Time Auto-Refresh Poller
     // ==========================================
+    const AUTO_REFRESH_SECONDS = 60;
     let autoRefreshTimer = null;
-    let autoRefreshCountdown = 15;
+    let autoRefreshCountdown = AUTO_REFRESH_SECONDS;
+    let lastUsageFetchTs = Date.now();
     let isAutoRefreshEnabled = true;
 
     let accountAdminOpen = false;
@@ -7269,6 +7517,7 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
 
     async function fetchUsageUpdate() {{
       try {{
+        lastUsageFetchTs = Date.now();
         const resp = await fetch('/api/usage', {{ cache: 'no-store' }});
         if (!resp.ok) return;
         const freshData = await resp.json();
@@ -7283,14 +7532,14 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
 
     function startAutoRefresh() {{
       if (autoRefreshTimer) clearInterval(autoRefreshTimer);
-      autoRefreshCountdown = 15;
+      autoRefreshCountdown = AUTO_REFRESH_SECONDS;
       autoRefreshTimer = setInterval(() => {{
         if (!isAutoRefreshEnabled) return;
         autoRefreshCountdown--;
         const timerEl = document.getElementById('txt-refresh-timer');
         if (timerEl) timerEl.innerText = `(${{autoRefreshCountdown}}s)`;
         if (autoRefreshCountdown <= 0) {{
-          autoRefreshCountdown = 15;
+          autoRefreshCountdown = AUTO_REFRESH_SECONDS;
           fetchUsageUpdate();
         }}
       }}, 1000);
@@ -7305,15 +7554,17 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
         if (timerEl) timerEl.innerText = `(${{t('relayAutoRefreshPaused')}})`;
       }} else {{
         if (dot) dot.style.background = 'var(--accent-green)';
-        autoRefreshCountdown = 15;
-        if (timerEl) timerEl.innerText = '(15s)';
+        autoRefreshCountdown = AUTO_REFRESH_SECONDS;
+        if (timerEl) timerEl.innerText = `(${{AUTO_REFRESH_SECONDS}}s)`;
       }}
     }}
 
     document.addEventListener('visibilitychange', () => {{
       if (document.visibilityState === 'visible' && isAutoRefreshEnabled) {{
-        fetchUsageUpdate();
-        autoRefreshCountdown = 15;
+        if (Date.now() - lastUsageFetchTs >= 30000) {{
+          fetchUsageUpdate();
+        }}
+        autoRefreshCountdown = AUTO_REFRESH_SECONDS;
       }}
     }});
 
