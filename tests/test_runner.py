@@ -1079,3 +1079,64 @@ def test_inspect_agy_process_conversations_prioritizes_presence_lock(tmp_path, m
     cids = inspect_agy_process_conversations(424242)
     assert cids[0] == "09542dad-b34a-4fff-a7dd-c86c3b4d1018"
     assert "fcd3dd6c-b25a-4fee-9619-fe63c9776aa9" in cids
+
+
+def test_session_runner_relay_not_aborted_on_child_sigint_exit(tmp_path, monkeypatch):
+    """
+    When SessionRunner itself interrupts child_proc for manual or automatic relay
+    (_relay_requested=True), child_proc typically exits with 130 / -SIGINT / -SIGTERM.
+    SessionRunner must proceed with the relay rather than mistaking it for user Ctrl+C.
+    """
+    import signal as _sig
+
+    mock_home = tmp_path / "home"
+    mock_home.mkdir()
+    base_dir = tmp_path / "profiles"
+
+    mgr = ProfileManager(base_dir=base_dir, real_home=mock_home)
+    p_src = mgr.add_profile("panya", "panya@example.com", custom_id="1")
+    p_dst = mgr.add_profile("myway", "myway@example.com", custom_id="2")
+
+    src_cli = mgr.get_profile_dir("panya") / ".gemini" / "antigravity-cli"
+    cid = "9ed9f8b1-b177-4912-b28a-d09a06f6e7e9"
+    _create_convo_db(src_cli / "conversations", cid)
+    _init_summaries_db(
+        src_cli,
+        [(cid, "Live Session", "2026-12-09 02:25:00+00:00", json.dumps([f"file://{tmp_path}"]), "", "", 0)],
+    )
+
+    def _run_case(relay_exit_code: int) -> None:
+        runner = SessionRunner(mgr, profile_identifier="1")
+        spawned_cmds = []
+
+        class DummyProc:
+            def __init__(self, cmd, **kwargs):
+                spawned_cmds.append(list(cmd))
+                self.pid = 555000 + len(spawned_cmds)
+
+            def poll(self):
+                return 0
+
+            def wait(self):
+                if len(spawned_cmds) == 1:
+                    runner._relay_requested = True
+                    runner._next_profile = p_dst
+                    runner._external_relay_cid = cid
+                    return relay_exit_code
+                return 0
+
+        monkeypatch.setattr("agy_multi.runner.resolve_herdr_context", lambda: (None, None))
+        monkeypatch.setattr("agy_multi.runner.set_terminal_pane_title", lambda t: None)
+        monkeypatch.setattr("subprocess.Popen", DummyProc)
+        monkeypatch.setattr(runner, "_watchdog_loop", lambda p: None)
+        monkeypatch.setattr("agy_multi.runner.get_profile_usage", lambda p, min_buffer_pct=0.0: {})
+        monkeypatch.setattr("time.sleep", lambda s: None)
+
+        ret = runner._run_loop(p_src, [])
+        assert ret == 0, f"Relay aborted prematurely on child exit_code={relay_exit_code}"
+        assert len(spawned_cmds) == 2
+        assert "--conversation" in spawned_cmds[1]
+        assert spawned_cmds[1][spawned_cmds[1].index("--conversation") + 1] == cid
+
+    for code in (130, -getattr(_sig, "SIGINT", 2), 143):
+        _run_case(code)

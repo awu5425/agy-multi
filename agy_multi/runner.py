@@ -148,7 +148,8 @@ class SessionRunner:
 
     def _interrupt_child(self) -> None:
         """Cross-platform gentle interrupt or termination of child_proc."""
-        if not self.child_proc or self.child_proc.poll() is not None:
+        proc = self.child_proc
+        if not proc or proc.poll() is not None:
             return
         detected = self._detect_child_conversation_id(self._curr_profile_name)
         if detected:
@@ -156,7 +157,7 @@ class SessionRunner:
         try:
             if sys.platform == "win32":
                 # Terminate child process tree to release console handles cleanly
-                pid = self.child_proc.pid
+                pid = proc.pid
                 try:
                     subprocess.run(
                         ["taskkill", "/F", "/T", "/PID", str(pid)],
@@ -167,12 +168,34 @@ class SessionRunner:
                         timeout=2.0
                     )
                 except Exception:
-                    self.child_proc.terminate()
+                    proc.terminate()
             else:
-                self.child_proc.send_signal(signal.SIGINT)
+                proc.send_signal(signal.SIGINT)
+                # Interactive TUI prompts often require a second SIGINT (or SIGTERM) to exit;
+                # escalate non-blockingly via daemon timers scoped to this exact child process.
+                def _escalate_term(target_proc=proc):
+                    try:
+                        if target_proc.poll() is None:
+                            target_proc.terminate()
+                    except Exception:
+                        pass
+
+                def _escalate_second_sigint(target_proc=proc):
+                    try:
+                        if target_proc.poll() is None:
+                            target_proc.send_signal(signal.SIGINT)
+                            t_term = threading.Timer(1.5, _escalate_term)
+                            t_term.daemon = True
+                            t_term.start()
+                    except Exception:
+                        pass
+
+                t_int = threading.Timer(1.5, _escalate_second_sigint)
+                t_int.daemon = True
+                t_int.start()
         except Exception:
             try:
-                self.child_proc.kill()
+                proc.kill()
             except Exception:
                 pass
 
@@ -459,15 +482,17 @@ class SessionRunner:
                     self._stop_watchdog.set()
                     restore_terminal()
 
-                # Detect user interruption from exit code (Windows 0xC000013A, Unix SIGINT 130, SIGTERM 143)
-                is_user_interrupt = exit_code in (
+                # Detect user interruption from exit code (Windows 0xC000013A, Unix SIGINT 130, SIGTERM 143).
+                # Never mistake SessionRunner's own relay-initiated interrupt (_relay_requested=True) for user Ctrl+C!
+                is_user_interrupt = (not self._relay_requested) and (exit_code in (
                     130,
                     3221225786,   # 0xC000013A (STATUS_CONTROL_C_EXIT)
                     -1073741510,  # 0xC000013A signed 32-bit int
                     143,          # SIGTERM
                     getattr(signal, "SIGINT", 2),
                     -(getattr(signal, "SIGINT", 2)),
-                )
+                    -(getattr(signal, "SIGTERM", 15)),
+                ))
                 if is_user_interrupt:
                     print(f"\n{YELLOW}[agy-multi] 接收到用户中断，会话已安全退出。{RESET}")
                     restore_terminal()
