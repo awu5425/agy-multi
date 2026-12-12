@@ -1356,3 +1356,59 @@ sys.exit(runner.run())
                 sup_proc.wait(timeout=3.0)
             except Exception:
                 sup_proc.kill()
+
+
+def test_session_runner_skips_quota_polling_when_auto_relay_disabled(tmp_path, monkeypatch):
+    """When auto_relay=False, SessionRunner must not call get_profile_usage (zero background agy -p /usage probes)."""
+    import agy_multi.runner as runner_mod
+
+    mock_home = tmp_path / "home"
+    mock_home.mkdir()
+    mgr = ProfileManager(base_dir=tmp_path / "profiles", real_home=mock_home)
+    mgr.add_profile("solo", "solo@example.com")
+    mgr.update_config(auto_relay=False)
+
+    quota_calls = []
+
+    def fail_if_quota_polled(*args, **kwargs):
+        quota_calls.append((args, kwargs))
+        raise AssertionError("get_profile_usage must not be called when auto_relay=False")
+
+    monkeypatch.setattr(runner_mod, "get_profile_usage", fail_if_quota_polled)
+
+    class _FakeProc:
+        pid = 999999
+        def __init__(self):
+            self.checks = 0
+        def poll(self):
+            self.checks += 1
+            return None if self.checks <= 3 else 0
+
+    runner = SessionRunner(mgr, profile_identifier="solo", poll_interval=0.1, quota_poll_interval=0.1)
+    assert runner.auto_relay is False
+    runner.child_proc = _FakeProc()
+    curr = mgr.find_profile("solo")
+    monkeypatch.setattr(runner, "_detect_child_conversation_id", lambda _name: "cid-local-1")
+
+    runner._watchdog_loop(curr)
+
+    assert quota_calls == []
+    assert runner._last_child_cid == "cid-local-1"
+
+    # Also verify pre-launch _run_loop() skips get_profile_usage() when auto_relay=False
+    class _CleanSpawnProc:
+        pid = 999998
+        def poll(self):
+            return 0
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr(runner_mod.subprocess, "Popen", lambda *a, **kw: _CleanSpawnProc())
+    monkeypatch.setattr(runner_mod, "find_agy_binary", lambda *_a, **_kw: "agy")
+    monkeypatch.setattr(runner_mod, "set_terminal_pane_title", lambda *_a, **_kw: None)
+    monkeypatch.setattr(runner_mod, "restore_terminal", lambda: None)
+    monkeypatch.setattr(runner_mod, "sync_global_gemini_config", lambda *_a, **_kw: None)
+
+    rc = runner._run_loop(curr, [])
+    assert rc == 0
+    assert quota_calls == []

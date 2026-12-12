@@ -8,7 +8,7 @@
 [![Python: 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://python.org)
 [![Platform: Linux | Windows | macOS](https://img.shields.io/badge/Platform-Linux%20%7C%20Windows%20%7C%20macOS-green.svg)](https://github.com/awu5425/agy-multi)
 [![Release](https://img.shields.io/github/v/release/awu5425/agy-multi?color=green)](https://github.com/awu5425/agy-multi/releases)
-[![Tests](https://img.shields.io/badge/tests-101%20passed-brightgreen.svg)](tests)
+[![Tests](https://img.shields.io/badge/tests-158%20passed-brightgreen.svg)](tests)
 [![GitHub stars](https://img.shields.io/github/stars/awu5425/agy-multi?style=social)](https://github.com/awu5425/agy-multi)
 
 [English](README.md) | [简体中文](README_zh.md)
@@ -103,11 +103,12 @@ agy-multi creds --save    # 自动提取官方 OAuth 凭据并写入 ~/.config/a
 ## 接力机制工作原理
 
 1. **启动与就绪** — `agy-auto` 依据可用配额综合评分，自动选出最优空闲账号启动。
-2. **运行时看门狗** — 后台监控轮询官方配额接口；当剩余配额 ≤ 设定的保留缓冲值（默认 0%，推荐 5%）时触发交接。
-3. **优雅保存** — 进程安全中断保存，随后通过 SQLite 官方 Online Backup API 逐页备份数据库。绝无 WAL 损坏，拒绝粗暴的文件直接复制。
-4. **智能目标优选** — 仅筛选当前活跃 PID 为 0 的空闲账号；正在其他终端忙碌的账号绝不会被误选。
-5. **无缝重载与跨项目隔离** — 会话数据库、元数据与 Brain 产物平滑迁移并在同一终端窗口直接拉起；通过常驻 `/presence/<cid>.lock` 会话锁与工作区路径严格绑定当前进程会话，杜绝多项目并发或 5H 停顿时误切其他项目会话或跨分屏劫持。若最近活跃记录为只读子代理（如 `research` subagent），接力会自动沿 `parent_conversation_id` 回溯至顶层主会话。
-6. **安全退出** — 在等待冷却期间，若发现会话已在其他地方被接管，supervisor 将以状态码 0 干净退出，杜绝脑裂。
+2. **运行时看门狗** — 后台监控以 **180s** 间隔轮询配额（与 **10s** 的本地 FD/标题/哨兵文件检测解耦）；当剩余配额 ≤ 设定的保留缓冲值（默认 0%，推荐 5%）时触发交接。若关闭自动接管（`agy-multi config --no-auto-relay` 或在看板设置关闭），则会彻底跳过启动前与后台配额轮询，避免冷启 `agy -p /usage` 诱发风控，同时保留本地会话追踪、标题更新与看板手动接力。
+3. **防风控配额缓存与熔断退避** — 配额查询跨进程共享原子写入（`0600`）的 `.agy_multi_quota_cache.json`（**180s TTL**），配合按账号 single-flight 锁、`max_workers=2` 并发上限、`loadCodeAssist` **6 小时**订阅缓存，以及 CLI `/usage` 返回完整组别时跳过冗余 `fetchAvailableModels`。一旦触发 `VALIDATION_REQUIRED`（`403`）或 `HTTP 429`，立即熔断后续 host/endpoint 请求并分别退避 **10 分钟** / **5 分钟**（状态标为 `VERIFICATION_REQUIRED`，自动排除出接力目标，重新登录刷新 Token 后自动解除）。Web 看板自动刷新周期为 **60s**（标签页切回 `visibilitychange` 30s 内节流）。
+4. **优雅保存** — 进程安全中断保存，随后通过 SQLite 官方 Online Backup API 逐页备份数据库。绝无 WAL 损坏，拒绝粗暴的文件直接复制。
+5. **智能目标优选** — 仅筛选当前活跃 PID 为 0、在看板可见（`show_on_dashboard`）且未处于安全验证/地区受限状态的空闲账号；正在其他终端忙碌的账号绝不会被误选。
+6. **无缝重载与跨项目隔离** — 会话数据库、元数据与 Brain 产物平滑迁移并在同一终端窗口直接拉起；通过常驻 `/presence/<cid>.lock` 会话锁与工作区路径严格绑定当前进程会话，杜绝多项目并发或 5H 停顿时误切其他项目会话或跨分屏劫持。若最近活跃记录为只读子代理（如 `research` subagent），接力会自动沿 `parent_conversation_id` 回溯至顶层主会话。
+7. **安全退出** — 在等待冷却期间，若发现会话已在其他地方被接管，supervisor 将以状态码 0 干净退出，杜绝脑裂。
 
 > 每次接力均获取排他性跨平台文件锁（Windows 下基于 `msvcrt.locking`，POSIX 下基于 `fcntl.flock` 控制 `relay.lock`），即使多个触发源同时激活也绝不发生竞态。
 
@@ -174,6 +175,8 @@ agy-multi login 1                     # 针对指定账号执行 Google OAuth �
 agy-multi add coder coder@ex.com -d "重构负责人"
 agy-multi edit 2 --name coder-pro --email newcoder@ex.com
 agy-multi clone 1 newcoder           # 克隆 Profile 配置（skills/mcp/settings，采用免提权 Junction 或软链）
+agy-multi inherit 2 --from host      # 向已有 Profile 同步 skills/mcp/plugins/settings（保留已有 OAuth Token）
+agy-multi remove 2 [--delete-data]   # 从注册表安全移除账号并刷新快捷脚本（别名 rm/del）
 agy-multi run [profile]               # 启动账号会话（等同于 agy-auto）
 agy-multi tab [profile] [-p DIR]       # 在 Orca 或 Windows Terminal 新建项目独立标签页启动
 agy-multi split [profile] [--split v|h] # 在 Orca 或 Windows Terminal 分屏窗格中启动
@@ -186,6 +189,8 @@ agy-multi relay --list-candidates     # 列出各候选账号的配额得分、5
 agy-multi refresh [id] [-f]           # 检查 Token 健康度并主动刷新即将过期的凭据
 agy-multi config                      # 查看当前配置
 agy-multi config --min-buffer 5       # 设置保留缓冲配额 % (0–50)；达到阈值即触发交接
+agy-multi config --auto-relay         # 开启自动接管与后台配额轮询（默认）
+agy-multi config --no-auto-relay      # 关闭自动接管并停止后台配额轮询（仅保留本地追踪与手动接力）
 agy-multi config --on-no-target pause # 无可用账号策略：pause (默认：打印倒计时并自动唤醒) | burn_buffer (消耗缓冲至 429)
 agy-multi creds [--save]              # 检查或自动发现并保存 OAuth 客户端凭证（支持 7×24h 后台静默续期）
 agy-multi server [-d] [--status] [--stop] # 启动看板服务（支持 Linux 与 Windows 脱机后台常驻）

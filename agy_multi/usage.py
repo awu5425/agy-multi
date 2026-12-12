@@ -1202,7 +1202,11 @@ def _fetch_official_quota_locked(
     if use_cache and cached_sub is not None and cached_sub.get("tier"):
         subscription = dict(cached_sub)
     else:
-        subscription = fetch_subscription(active_token or "")
+        subscription = fetch_subscription(active_token or "", api_state=api_state)
+        if api_state["validation_required"]:
+            return _record_backoff("validation")
+        if api_state["rate_limited"]:
+            return _record_backoff("rate_limit")
         if isinstance(subscription, dict) and subscription.get("tier"):
             cached_sub = dict(subscription)
             cached_sub_ts = now
@@ -1799,7 +1803,7 @@ def subscription_from_load_code_assist(data: Optional[Dict[str, Any]]) -> Dict[s
     }
 
 
-def fetch_subscription(access_token: str) -> Dict[str, Any]:
+def fetch_subscription(access_token: str, *, api_state: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Subscription tier from loadCodeAssist. Failure leaves the tier unknown."""
     if not access_token:
         return subscription_from_load_code_assist(None)
@@ -1820,6 +1824,21 @@ def fetch_subscription(access_token: str) -> Dict[str, Any]:
             return subscription_from_load_code_assist(payload)
         except urllib.error.HTTPError as e:
             if e.code == 401:
+                return subscription_from_load_code_assist(None)
+            err_body = ""
+            try:
+                err_body = e.read().decode("utf-8", errors="ignore")
+            except Exception:
+                pass
+            if e.code == 403 and _is_validation_required_text(err_body):
+                if api_state is not None:
+                    api_state["validation_required"] = True
+                logger.warning("loadCodeAssist on %s hit VALIDATION_REQUIRED; circuit-breaking", host)
+                return subscription_from_load_code_assist(None)
+            if e.code == 429:
+                if api_state is not None:
+                    api_state["rate_limited"] = True
+                logger.warning("loadCodeAssist on %s returned HTTP 429; backing off", host)
                 return subscription_from_load_code_assist(None)
             continue
         except Exception:
@@ -4769,6 +4788,7 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
         statusCooldown: "⏳ 5H冷却中",
         statusNotAuth: "○ 未登录",
         statusRegion: "⚠️ 地区受限",
+        statusVerification: "⚠️ 需账号验证",
         statusClaudeEx: "⚠️ Claude已耗尽",
         pidRunning: "● 运行中",
         pidSingle: "● PID:",
@@ -4792,7 +4812,7 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
         lblCfgBuffer: "5H 配额保底余量比例",
         descCfgBuffer: "当账号 5H 剩余配额低于此阈值时，自动触发接力迁移或保护性挂起，防止把当前账号额度完全打光。",
         lblCfgAutoRelay: "自动接管开关 (Auto Takeover)",
-        descCfgAutoRelay: "When enabled: automatically migrates to an idle ready account. When disabled: gracefully suspends current session without switching accounts.",
+        descCfgAutoRelay: "开启时：每 3 分钟检查配额并在触碰保底时自动迁移至空闲就绪账号。关闭时：停止后台配额轮询（防风控），仅保留本地会话追踪与看板手动接力。",
         lblCfgFallback: "无替代账号可用时策略",
         optPause: "挂起倒计时等待（推荐，等账号配额刷新自动唤醒）",
         optBurn: "继续消耗保底余量（直至 0% 彻底耗尽）",
@@ -4810,6 +4830,7 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
         relayDisabledNotAuth: "未登录，无法发起接力",
         relayDisabledExpired: "凭证已过期，无法发起接力",
         relayDisabledRegion: "地区受限，无法发起接力",
+        relayDisabledVerification: "账号触发安全验证（已退避），无法发起接力",
         relayDisabledIdle: "账号当前处于空闲状态（无运行中任务），无法发起接力",
         relayDisabledNoConvo: "无活跃会话记录，无法接力",
         relayNoTargetBtn: "无可接力目标",
@@ -4818,6 +4839,7 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
         relayReasonNotAuth: "未登录 (需 login)",
         relayReasonExpired: "凭证已过期 (需刷新)",
         relayReasonRegion: "地区受限",
+        relayReasonVerification: "需安全验证 (已退避)",
         relayReasonCooldown: "5H配额耗尽/冷却中",
         relayReasonBuffer: "配额触碰保底",
         relayReasonWeekly: "周配额已耗尽",
@@ -4984,6 +5006,7 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
         statusCooldown: "⏳ 5H Cooldown",
         statusNotAuth: "○ Not Logged In",
         statusRegion: "⚠️ Region Restricted",
+        statusVerification: "⚠️ Verification Required",
         statusClaudeEx: "⚠️ Claude Exhausted",
         statusExpired: "⚠️ Token Expired",
         statusExpiringSoon: "⚠️ Token Expiring Soon",
@@ -4993,6 +5016,7 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
         relayDisabledNotAuth: "Not logged in, cannot relay",
         relayDisabledExpired: "Token expired, cannot relay",
         relayDisabledRegion: "Region restricted, cannot relay",
+        relayDisabledVerification: "Account verification required (backed off), cannot relay",
         relayDisabledIdle: "Account is idle (no running task), cannot relay",
         relayDisabledNoConvo: "No active conversations to relay",
         relayNoTargetBtn: "No Target Available",
@@ -5001,6 +5025,7 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
         relayReasonNotAuth: "Not logged in",
         relayReasonExpired: "Token expired",
         relayReasonRegion: "Region restricted",
+        relayReasonVerification: "Verification required (backed off)",
         relayReasonCooldown: "5H cooldown/exhausted",
         relayReasonBuffer: "Below reserve buffer",
         relayReasonWeekly: "Weekly limit reached",
@@ -5029,7 +5054,7 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
         lblCfgBuffer: "5H Reserve Buffer Ratio",
         descCfgBuffer: "When 5H remaining quota drops below this threshold, automatically triggers relay or graceful suspension.",
         lblCfgAutoRelay: "Automatic Takeover (Auto Relay)",
-        descCfgAutoRelay: "When enabled: automatically migrates to an idle ready account. When disabled: gracefully suspends current session without switching accounts.",
+        descCfgAutoRelay: "When enabled: polls quota every 3 min and automatically migrates to an idle ready account. When disabled: stops background quota polling (anti-risk-control) while keeping local session tracking and manual relay.",
         lblCfgFallback: "When No Alternative Account Available",
         optPause: "Suspend with Countdown (Recommended: auto-wakes on quota reset)",
         optBurn: "Burn Buffer (Keep running until 0%)",
@@ -5321,8 +5346,9 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
 
         const isNotAuth = !acc.auth || !acc.auth.is_valid || usability.code === 'NOT_AUTH';
         const isRegion = usability.code === 'REGION_PENDING';
+        const isVerificationRequired = usability.code === 'VERIFICATION_REQUIRED';
         const isTokenExpired = usability.code === 'TOKEN_EXPIRED';
-        const isAccountDisabled = isNotAuth || isRegion || isTokenExpired;
+        const isAccountDisabled = isNotAuth || isRegion || isTokenExpired || isVerificationRequired;
 
         // Gemini Weekly Limit Remaining (ROW 1: WEEKLY)
         const pctWk = isNotAuth ? 0 : (gWk ? gWk.remainingPct : 100);
@@ -5363,6 +5389,7 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
         let statusLabel = usability.label || t('statusReady');
         if (usability.code === 'NOT_AUTH') statusLabel = t('statusNotAuth');
         else if (usability.code === 'REGION_PENDING') statusLabel = t('statusRegion');
+        else if (isVerificationRequired) statusLabel = t('statusVerification');
         else if (usability.code === 'WEEKLY_EXHAUSTED' || isWklyNearZero) {{
           // Both Gemini + Claude/GPT exhausted → generic; only Gemini → Gemini-specific.
           // Near-zero weekly (e.g. 0.37%) rounds to 0% and must not stay "可用".
@@ -5417,6 +5444,8 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
 
         const cdWkCapsuleHtml = isRegion ? `
           <span>${{t('statusRegion')}}</span>
+        ` : (isVerificationRequired ? `
+          <span>${{t('statusVerification')}}</span>
         ` : (isNotAuth ? `
           <span>${{t('statusNotAuth')}}</span>
         ` : (isTokenExpired ? `
@@ -5425,7 +5454,7 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
           <span>⏳</span> <strong class="countdown-time mono" data-reset-ts="${{gWk.resetTs || 0}}">...</strong>
         ` : `
           <span style="color:#10b981">✓</span> <span>${{oq.available ? t('ready100Short') : t('pendingAuth')}}</span>
-        `)));
+        `))));
 
         // 2. Gemini 5H Capsule (ROW 2: 5H)
         let fill5hClass = 'fill-green';
@@ -5447,6 +5476,8 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
 
         const cd5hCapsuleHtml = isRegion ? `
           <span>${{t('statusRegion')}}</span>
+        ` : (isVerificationRequired ? `
+          <span>${{t('statusVerification')}}</span>
         ` : (isNotAuth ? `
           <span>${{t('statusNotAuth')}}</span>
         ` : (isTokenExpired ? `
@@ -5457,7 +5488,7 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
           <span>⏳</span> <strong class="countdown-time mono" data-reset-ts="${{g5h.resetTs || 0}}">...</strong>
         ` : `
           <span style="color:#10b981">✓</span> <span>${{oq.available ? t('ready100Short') : t('pendingAuth')}}</span>
-        `))));
+        `)))));
 
         // 3. Claude & GPT Weekly Capsule (ROW 1: WEEKLY)
         let fillClaudeWkClass = 'fill-green';
@@ -5478,6 +5509,8 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
 
         const cdClaudeWkCapsuleHtml = isRegion ? `
           <span>${{t('statusRegion')}}</span>
+        ` : (isVerificationRequired ? `
+          <span>${{t('statusVerification')}}</span>
         ` : (isNotAuth ? `
           <span>${{t('statusNotAuth')}}</span>
         ` : (isTokenExpired ? `
@@ -5488,7 +5521,7 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
           <span>⏳</span> <strong class="countdown-time mono" data-reset-ts="${{cWk.resetTs || 0}}">...</strong>
         ` : `
           <span style="color:${{oq.available ? '#10b981' : 'var(--text-muted)'}}">✓</span> <span>${{oq.available ? t('ready100Short') : t('needLogin')}}</span>
-        `))));
+        `)))));
 
         // 4. Claude & GPT 5H Capsule (ROW 2: 5H)
         let fillClaude5hClass = 'fill-green';
@@ -5513,6 +5546,8 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
 
         const cdClaude5hCapsuleHtml = isRegion ? `
           <span>${{t('statusRegion')}}</span>
+        ` : (isVerificationRequired ? `
+          <span>${{t('statusVerification')}}</span>
         ` : (isNotAuth ? `
           <span>${{t('statusNotAuth')}}</span>
         ` : (isTokenExpired ? `
@@ -5523,7 +5558,7 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
           <span>⏳</span> <strong class="countdown-time mono" data-reset-ts="${{c5h.resetTs || 0}}">...</strong>
         ` : `
           <span style="color:${{oq.available ? '#10b981' : 'var(--text-muted)'}}">✓</span> <span>${{oq.available ? t('ready100Short') : t('needLogin')}}</span>
-        `))));
+        `)))));
 
         // PID label localization
         let pidText = t('pidIdle');
@@ -5545,6 +5580,9 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
         }} else if (usability.code === 'REGION_PENDING') {{
           canInitiateRelay = false;
           relayDisabledReason = t('relayDisabledRegion');
+        }} else if (isVerificationRequired) {{
+          canInitiateRelay = false;
+          relayDisabledReason = t('relayDisabledVerification');
         }} else if (!acc.active_pids || acc.active_pids.length === 0) {{
           canInitiateRelay = false;
           relayDisabledReason = t('relayDisabledIdle');
@@ -5737,6 +5775,8 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
           let cdHtml = '';
           if (isRegion) {{
             cdHtml = `<span>${{t('statusRegion')}}</span>`;
+          }} else if (isVerificationRequired) {{
+            cdHtml = `<span>${{t('statusVerification')}}</span>`;
           }} else if (isNotAuth) {{
             cdHtml = `<span>${{t('statusNotAuth')}}</span>`;
           }} else if (isTokenExpired) {{
@@ -7106,6 +7146,9 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
         if (u.code === 'REGION_PENDING') {{
           return {{ eligible: false, reason: t('relayReasonRegion') }};
         }}
+        if (u.code === 'VERIFICATION_REQUIRED') {{
+          return {{ eligible: false, reason: t('relayReasonVerification') }};
+        }}
         if (u.is_target_eligible === false) {{
           return {{ eligible: false, reason: u.target_ineligible_reason || u.reason || t('relayReasonIneligible') }};
         }}
@@ -7451,6 +7494,7 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
         let login = t('loggedIn');
         if (code === 'NOT_AUTH') login = t('statusNotAuth');
         else if (code === 'TOKEN_EXPIRED' || expInfo.state === 'expired') login = `<span class="status-tag status-exhausted">${{t('statusExpired')}}</span>`;
+        else if (code === 'VERIFICATION_REQUIRED') login = `<span class="status-tag status-warning">${{t('statusVerification')}}</span>`;
         else if (expInfo.state === 'expiring_soon') login = `<span class="status-tag status-warning">${{t('statusExpiringSoon')}} (${{expInfo.days_remaining}}d)</span>`;
         else if (expInfo.state === 'refreshable') login = `<span class="status-tag status-ready">${{t('statusAutoRefresh')}}</span>`;
         else if (code === 'REGION_PENDING') login = t('statusRegion');

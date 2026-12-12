@@ -17,7 +17,7 @@
    - Missing credentials cause refresh to fail with a clear error; they do not crash the process.
 2. **Strict File Permissions**:
    - Profile sandbox directories (`~/.gemini-profiles/<name>/`) are created with `0700` permissions.
-   - OAuth tokens (`antigravity-oauth-token`) and account registry files (`accounts.json`) are enforced with `0600` permissions after write/import.
+   - OAuth tokens (`antigravity-oauth-token`), account registry files (`accounts.json`), and cross-process quota cache/backoff files (`.agy_multi_quota_cache.json`) are atomically written with `0600` permissions.
 3. **Sensitive Directory Exclusion**:
    - Host environment symlinking strictly excludes sensitive paths: `.ssh`, `.gnupg`, `.gpg`, `.aws`, `.azure`, `.kube`, `.docker`, `.netrc`, `.vault-token`, and `.git-credentials`.
 4. **Network Exposure & LAN Auth**:
@@ -25,6 +25,10 @@
    - Cross-Origin Resource Sharing (CORS) is restricted to loopback/local origins.
    - **Loopback + no token**: local convenience — GET `/api/*` and the HTML dashboard may be accessed without a token from the local machine; mutating `POST` endpoints still require a token when one is configured.
    - **Non-loopback bind and/or `AGY_MULTI_SERVER_TOKEN` / `--token` configured**: **all** endpoints — including GET `/api/*` and the HTML dashboard — require a valid `Authorization: Bearer …` or `X-API-Token` header. Binding to a LAN/public interface without a token auto-generates one at startup.
+5. **Anti-Abuse & Rate-Limit Backoff**:
+   - Quota polling enforces a `180s` cross-process cache, per-account single-flight locks, `max_workers=2` concurrency, and `6h` `loadCodeAssist` caching.
+   - Any HTTP `403 VALIDATION_REQUIRED` or `429` immediately circuit-breaks follow-up host/endpoint calls and writes a `10m` / `5m` backoff state (`VERIFICATION_REQUIRED`, excluded from auto-relay targets and auto-cleared on re-login).
+   - Setting `auto_relay=False` (`agy-multi config --no-auto-relay`) completely disables pre-launch and background quota polling.
 
 ## Credential rotation after history exposure
 

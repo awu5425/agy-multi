@@ -2048,6 +2048,157 @@ def test_cli_quota_skips_redundant_models_and_caches_subscription(tmp_path, monk
     assert len(urls_called) == 2 and "loadCodeAssist" in urls_called[1]
 
 
+def test_fetch_subscription_validation_required_and_429_circuit_break(tmp_path, monkeypatch):
+    """fetch_subscription must circuit-break on HTTP 403 VALIDATION_REQUIRED and HTTP 429
+    without retrying the second host, and _fetch_official_quota_locked must persist backoff."""
+    import io
+    import json
+    import urllib.error
+    import urllib.request
+    import agy_multi.usage as usage_mod
+
+    usage_mod._QUOTA_CACHE.clear()
+
+    # 1. Direct fetch_subscription 403 VALIDATION_REQUIRED -> single host call
+    urls_403 = []
+
+    def mock_403(req, *args, **kwargs):
+        urls_403.append(req.full_url)
+        body = json.dumps({
+            "error": {
+                "code": 403,
+                "message": "Verify your account to continue.",
+                "details": [{"reason": "VALIDATION_REQUIRED"}],
+            }
+        }).encode("utf-8")
+        raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, io.BytesIO(body))
+
+    monkeypatch.setattr(urllib.request, "urlopen", mock_403)
+    state_403 = {"validation_required": False, "rate_limited": False}
+    sub_403 = usage_mod.fetch_subscription("tok-1", api_state=state_403)
+    assert sub_403["tier"] is None
+    assert state_403["validation_required"] is True
+    assert state_403["rate_limited"] is False
+    assert len(urls_403) == 1
+
+    # 2. Direct fetch_subscription HTTP 429 -> single host call
+    urls_429 = []
+
+    def mock_429(req, *args, **kwargs):
+        urls_429.append(req.full_url)
+        raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", {}, io.BytesIO(b"{}"))
+
+    monkeypatch.setattr(urllib.request, "urlopen", mock_429)
+    state_429 = {"validation_required": False, "rate_limited": False}
+    sub_429 = usage_mod.fetch_subscription("tok-2", api_state=state_429)
+    assert sub_429["tier"] is None
+    assert state_429["rate_limited"] is True
+    assert state_429["validation_required"] is False
+    assert len(urls_429) == 1
+
+    # 3. End-to-end inside fetch_official_quota when CLI succeeds but loadCodeAssist returns 403 VALIDATION_REQUIRED
+    pdir = tmp_path / "sub_verify"
+    cli = pdir / ".gemini" / "antigravity-cli"
+    cli.mkdir(parents=True)
+    (cli / "antigravity-oauth-token").write_text(
+        json.dumps({"token": {"access_token": "ya29.sub", "expiry": "2099-01-01T00:00:00Z"}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        usage_mod,
+        "_fetch_via_cli",
+        lambda _p: {
+            "groups": [
+                {
+                    "displayName": "Gemini Models",
+                    "buckets": [{"bucketId": "gemini-5h", "remainingFraction": 0.9}],
+                },
+                {
+                    "displayName": "Claude and GPT models",
+                    "buckets": [{"bucketId": "3p-weekly", "remainingFraction": 1.0}],
+                },
+            ]
+        },
+    )
+    urls_403.clear()
+    monkeypatch.setattr(urllib.request, "urlopen", mock_403)
+    res = usage_mod.fetch_official_quota(pdir, use_cache=True)
+    assert res["available"] is False
+    assert res["validation_required"] is True
+    assert len(urls_403) == 1
+    assert (cli / usage_mod._QUOTA_DISK_CACHE_FILENAME).is_file()
+
+
+def test_dashboard_renders_verification_required_state():
+    """Dashboard HTML/JS must handle VERIFICATION_REQUIRED across cards, relay guards, admin table, and i18n."""
+    import re
+    import shutil
+    import subprocess
+    import tempfile
+    from pathlib import Path
+    from agy_multi.usage import render_html_dashboard
+
+    mock_data = {
+        "generated_at": 1700000000.0,
+        "config": {"min_buffer_pct": 5.0, "auto_relay": False, "on_no_target": "pause"},
+        "totals": {
+            "stats_5h": {"requests": 0, "total_tokens": 0},
+            "stats_7d": {"requests": 0, "total_tokens": 0},
+            "stats_all": {"requests": 0, "total_tokens": 0, "thinking_tokens": 0, "output_tokens": 0},
+            "daily_stats": {},
+            "calendar_stats": {},
+        },
+        "accounts": [
+            {
+                "id": "1",
+                "name": "verify-acc",
+                "email": "verify@example.com",
+                "auth": {"is_valid": True, "expiry_info": {"state": "refreshable"}},
+                "usability": {
+                    "code": "VERIFICATION_REQUIRED",
+                    "label": "⚠️ 需账号验证",
+                    "is_usable": False,
+                    "is_target_eligible": False,
+                },
+                "official_quota": {"available": False, "validation_required": True, "reason": "VALIDATION_REQUIRED"},
+                "stats_5h": {"requests": 0, "total_tokens": 0},
+                "stats_7d": {"requests": 0, "total_tokens": 0},
+                "stats_all": {"requests": 0, "total_tokens": 0},
+                "daily_stats": {},
+                "active_pids": [1234],
+                "conversations": [],
+            }
+        ],
+    }
+
+    html = render_html_dashboard(mock_data)
+    for token in (
+        "statusVerification",
+        "relayDisabledVerification",
+        "relayReasonVerification",
+        "VERIFICATION_REQUIRED",
+        "isVerificationRequired",
+        "停止后台配额轮询",
+        "stops background quota polling",
+    ):
+        assert token in html
+
+    scripts = re.findall(r"<script>(.*?)</script>", html, re.DOTALL)
+    assert len(scripts) >= 1
+    node_bin = shutil.which("node")
+    if node_bin:
+        for script_content in scripts:
+            with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as tf:
+                tf.write(script_content)
+                tf_path = tf.name
+            try:
+                chk = subprocess.run([node_bin, "--check", tf_path], capture_output=True, text=True)
+                assert chk.returncode == 0, f"Script syntax error:\n{chk.stderr}"
+            finally:
+                Path(tf_path).unlink(missing_ok=True)
+
+
+
 
 
 

@@ -282,6 +282,11 @@ class SessionRunner:
                 if self.poll_interval > 0.5:
                     continue
 
+            if not self.auto_relay:
+                # Auto takeover is disabled: keep fast local FD/title/sentinel monitoring
+                # without spawning background `agy -p /usage` probes that trigger Google VALIDATION_REQUIRED.
+                continue
+
             now_mono = time.monotonic()
             if now_mono - last_quota_poll_ts < self.quota_poll_interval:
                 continue
@@ -305,13 +310,6 @@ class SessionRunner:
             if g_5h_rem <= self.min_buffer_pct:
                 if burned_buffer:
                     continue  # Already burning buffer, let it run until 0% / 429
-
-                if not self.auto_relay:
-                    self._relay_requested = True
-                    self._next_profile = None
-                    self._relay_notice = f"账号 [{curr_profile['name']}] 5H 配额触碰保底 ({g_5h_rem:.1f}%)。自动接管已关闭，温和暂停现场。"
-                    self._interrupt_child()
-                    break
 
                 # Try finding an idle relay candidate
                 best_target = self.manager.get_best_relay_target(
@@ -392,24 +390,20 @@ class SessionRunner:
             self._last_child_cid = None
             self._curr_profile_name = curr_profile["name"]
 
-            # Check if current profile is already exhausted before starting
-            try:
-                usage = get_profile_usage(curr_profile, min_buffer_pct=self.min_buffer_pct)
-                oq = usage.get("official_quota", {})
-                gemini_q = oq.get("groups", {}).get("gemini", {}).get("buckets", {})
-                g_5h = gemini_q.get("gemini-5h")
-                g_wk = gemini_q.get("gemini-weekly")
-                if (g_5h and g_5h.get("disabled")) or bucket_is_depleted(g_wk):
-                    g_5h_rem = 0.0
-                else:
-                    g_5h_rem = float(g_5h.get("remainingPct", 100)) if g_5h else 100.0
-
-                if g_5h_rem <= self.min_buffer_pct:
-                    if not self.auto_relay:
-                        print(f"{YELLOW}[agy-multi] 账号 [{curr_profile['name']}] 配额不足 ({g_5h_rem:.1f}% <= {self.min_buffer_pct:.1f}%)。自动接管已关闭，暂停启动。{RESET}")
-                        self._relay_requested = True
-                        self._next_profile = None
+            # Check if current profile is already exhausted before starting (only when auto_relay is enabled)
+            if self.auto_relay:
+                try:
+                    usage = get_profile_usage(curr_profile, min_buffer_pct=self.min_buffer_pct)
+                    oq = usage.get("official_quota", {})
+                    gemini_q = oq.get("groups", {}).get("gemini", {}).get("buckets", {})
+                    g_5h = gemini_q.get("gemini-5h")
+                    g_wk = gemini_q.get("gemini-weekly")
+                    if (g_5h and g_5h.get("disabled")) or bucket_is_depleted(g_wk):
+                        g_5h_rem = 0.0
                     else:
+                        g_5h_rem = float(g_5h.get("remainingPct", 100)) if g_5h else 100.0
+
+                    if g_5h_rem <= self.min_buffer_pct:
                         print(f"{YELLOW}[agy-multi] 账号 [{curr_profile['name']}] 配额不足 ({g_5h_rem:.1f}% <= {self.min_buffer_pct:.1f}%)，正在查找就绪账号...{RESET}")
                         alt = self.manager.get_best_relay_target(curr_profile["name"], min_buffer_pct=self.min_buffer_pct, require_idle=True)
                         if alt:
@@ -423,8 +417,8 @@ class SessionRunner:
                                 print(f"{YELLOW}[agy-multi] ⚠️ 当前无可用空闲账号，无法启动已耗尽的账号 [{curr_profile['name']}]。{RESET}")
                                 self._relay_requested = True
                                 self._next_profile = None
-            except Exception:
-                pass
+                except Exception:
+                    pass
 
             # Only spawn child process if relay countdown was not triggered immediately
             if not (self._relay_requested and not self._next_profile):

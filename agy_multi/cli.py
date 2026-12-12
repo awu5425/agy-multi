@@ -102,7 +102,7 @@ def cmd_status(manager: ProfileManager, args: argparse.Namespace) -> int:
 
     print(f"{BOLD}⚙️  Watchdog Policy:{RESET}")
     print(f"  • Min Reserve Buffer : {CYAN}{min_buf:.1f}%{RESET}")
-    print(f"  • Auto Takeover      : {GREEN}Enabled{RESET}" if auto_relay else f"  • Auto Takeover      : {YELLOW}Disabled (Pause Only){RESET}")
+    print(f"  • Auto Takeover      : {GREEN}Enabled{RESET}" if auto_relay else f"  • Auto Takeover      : {YELLOW}Disabled (No Background Quota Polling; Manual Relay Only){RESET}")
     print(f"  • Fallback on Empty  : {CYAN}{on_no_target}{RESET} ({'Pause & wait for reset' if on_no_target == 'pause' else 'Burn remaining reserve buffer'})")
     print()
 
@@ -187,6 +187,8 @@ def cmd_status(manager: ProfileManager, args: argparse.Namespace) -> int:
                     reasons.append(f"[{p['name']}] Token expired (run 'agy-{p['id']}' to refresh or login)")
                 elif u_code == "REGION_PENDING":
                     reasons.append(f"[{p['name']}] Region restricted (Google account restricted)")
+                elif u_code == "VERIFICATION_REQUIRED":
+                    reasons.append(f"[{p['name']}] Verification required by Google (backed off)")
                 elif p.get("active_pids"):
                     reasons.append(f"[{p['name']}] Busy with active process (PID {p['active_pids']})")
                 elif usability.get("target_ineligible_reason"):
@@ -298,7 +300,7 @@ def cmd_usage(manager: ProfileManager, args: argparse.Namespace) -> int:
             usability_str = f"{YELLOW}{label}{RESET}"
         elif code == "WEEKLY_EXHAUSTED":
             usability_str = f"{RED}{label}{RESET}"
-        elif code == "REGION_PENDING":
+        elif code in ("REGION_PENDING", "VERIFICATION_REQUIRED"):
             usability_str = f"{YELLOW}{label}{RESET}"
         elif code == "NOT_AUTH":
             usability_str = f"{RED}{label}{RESET}"
@@ -441,7 +443,7 @@ def cmd_config(manager: ProfileManager, args: argparse.Namespace) -> int:
         cfg = manager.update_config(**kwargs)
         print(f"\n{BOLD}{GREEN}✓ Configuration updated successfully!{RESET}")
         print(f"  {BOLD}Minimum Quota Buffer (保底余量):{RESET} {CYAN}{cfg.get('min_buffer_pct', 0.0)}%{RESET}")
-        auto_str = f"{GREEN}Enabled (开启){RESET}" if cfg.get("auto_relay", True) else f"{YELLOW}Disabled (关闭 - 仅暂停不切换){RESET}"
+        auto_str = f"{GREEN}Enabled (开启){RESET}" if cfg.get("auto_relay", True) else f"{YELLOW}Disabled (关闭 - 停止后台配额轮询，仅保留手动接力){RESET}"
         print(f"  {BOLD}Auto Takeover (自动接管):{RESET} {auto_str}")
         print(f"  {BOLD}No Relay Target Policy (无接力兜底策略):{RESET} {CYAN}{cfg.get('on_no_target', 'pause')}{RESET}\n")
         return 0
@@ -449,13 +451,13 @@ def cmd_config(manager: ProfileManager, args: argparse.Namespace) -> int:
         cfg = manager.get_config()
         print(f"\n{BOLD}{CYAN}=== agy-multi Configuration ==={RESET}\n")
         print(f"  {BOLD}Minimum Quota Buffer (保底余量):{RESET} {GREEN}{cfg.get('min_buffer_pct', 0.0)}%{RESET}")
-        auto_str = f"{GREEN}Enabled (开启){RESET}" if cfg.get("auto_relay", True) else f"{YELLOW}Disabled (关闭 - 仅暂停不切换){RESET}"
+        auto_str = f"{GREEN}Enabled (开启){RESET}" if cfg.get("auto_relay", True) else f"{YELLOW}Disabled (关闭 - 停止后台配额轮询，仅保留手动接力){RESET}"
         print(f"  {BOLD}Auto Takeover (自动接管):{RESET} {auto_str}")
         print(f"  {BOLD}No Relay Target Policy (无接力兜底策略):{RESET} {GREEN}{cfg.get('on_no_target', 'pause')}{RESET}")
         print("\nTo update settings:")
         print(f"  {CYAN}agy-multi config --min-buffer 5{RESET}           (keep 5% reserve buffer)")
         print(f"  {CYAN}agy-multi config --auto-relay{RESET}             (enable auto takeover)")
-        print(f"  {CYAN}agy-multi config --no-auto-relay{RESET}          (disable auto takeover, pause only)")
+        print(f"  {CYAN}agy-multi config --no-auto-relay{RESET}          (disable auto takeover & stop background quota polling)")
         print(f"  {CYAN}agy-multi config --on-no-target pause{RESET}     (pause & countdown if no account)")
         print(f"  {CYAN}agy-multi config --on-no-target burn_buffer{RESET} (burn buffer to 0% if no account)\n")
         return 0
@@ -1787,7 +1789,7 @@ def main():
     p_config = subparsers.add_parser("config", help="View or modify global configuration (e.g. reserve quota buffer)")
     p_config.add_argument("--min-buffer", type=float, help="Set minimum quota buffer percentage (e.g. 5 for 5%)")
     p_config.add_argument("--auto-relay", dest="auto_relay", action="store_true", default=None, help="Enable automatic quota takeover")
-    p_config.add_argument("--no-auto-relay", dest="auto_relay", action="store_false", help="Disable automatic quota takeover (pause only)")
+    p_config.add_argument("--no-auto-relay", dest="auto_relay", action="store_false", help="Disable automatic quota takeover and stop background quota polling")
     p_config.add_argument("--on-no-target", choices=["pause", "burn_buffer"], help="Set fallback policy when no relay target is available")
 
     # relay

@@ -4,12 +4,12 @@
 私有接入信息：本文只记录逻辑项目名和仓库相对路径。真实主机、账号、本机目录映射及凭据引用由 ops/本机受控接入记录提供；不要写入可同步文档，缺少时向 ops 请求该项目授权，不扫描或猜测。
 集成分支：`main`
 GitHub：`https://github.com/awu5425/agy-multi.git`（ops 单向同步副本）
-同步范围与状态：Hub 已存在 `main` 及截至 v1.5.5 的版本标签；GitHub 同步本轮未核验，由 ops 确认，不能从 Hub push 成功推断。
+同步范围与状态：Hub 已存在 `main`、`hub-private-auth` 及截至 `v1.6.2` 的版本标签；GitHub 同步本轮未核验，由 ops 确认，不能从 Hub push 成功推断。
 项目文件区：交付物按 ops 指定的项目投递区存放。应用凭据由 ops 授权；secrets 目录、授权名单和实际分发状态本轮未核验。
 共用规则：Hub `_collab.git`《项目接力约定》v1.7（已核对规则仓 commit `4a2e50f`；之后有新指令先核对最新规则）。
-当前负责人 / 状态 / 更新时间：`Antigravity` · 修复 `inherit_profile_config()` 同步已有 profile 时误删 OAuth Token 与丢失 `plugins` 配置缺陷、修复假 Argon/配额降频及订阅 6h 缓存过期与共享配置并发保护，全量测试、静态检查与图谱更新通过 · 2026-12-10 00:45 CST (UTC+8)。
-本棒工作台 / 工作分支 / 基准 commit：Linux 开发机的项目工作副本 / `main` / `ffcdf17`。
-文件清单及验证记录：155 项单测与两条 CI 同等 Ruff 静态检查全量通过；已在 `main` 刷新干净的 `graphify-out/` 图谱。
+当前负责人 / 状态 / 更新时间：`Antigravity` · 拉齐 PC 端防风控改动至 `main` 与 `hub-private-auth`，清理 `_watchdog_loop` 死分支、补齐 `fetch_subscription` 熔断与 `VERIFICATION_REQUIRED` 前后端/CLI 展示，并同步全量文档与图谱 · 2026-12-12 15:15 CST (UTC+8)。
+本棒工作台 / 工作分支 / 基准 commit：Linux 开发机的项目工作副本 / `main`（合入 `hub-private-auth`） / `5505974`。
+文件清单及验证记录：`main` 分支 158 项单测与两条 CI 同等 Ruff 静态检查全量通过；已刷新 `graphify-out/` 图谱。
 
 ---
 
@@ -20,6 +20,8 @@ GitHub：`https://github.com/awu5425/agy-multi.git`（ops 单向同步副本）
 - **本地开发入口**：`agy-multi --help` 可确认 CLI；需要看板时使用独立本地环境和显式 `--host 127.0.0.1 --port <空闲端口>`，不触碰 Hub 的常驻服务。
 - **配置如何加载**：项目根 `.env` 不会自动加载。源码默认读取 `~/.config/agy-multi/env`，不存在时回退 `oauth.env`；既有进程环境值优先。模板只是变量清单，真实配置由 ops 经授权注入或放到实际支持的位置。CLI 的 host/port 应显式传参，不能假设模板值一定覆盖 CLI 默认值。
 - **最近验证**：
+  - 2026-12-12（防风控机制代码与文档全量拉齐）：基准 `5505974`（`main`，并同步合入 `hub-private-auth`），Linux / Python 3.12.3，`.venv` 隔离环境；合入 `8820970` 的公开改动（`runner.py`、`test_runner.py`、`CHANGELOG.md`），清理 `_watchdog_loop` 死分支，对齐 `--no-auto-relay` / 看板文案，补齐 `fetch_subscription()` `403/429` 熔断退避与 `VERIFICATION_REQUIRED` 前后端/CLI 展示，更新 `README.md`、`README_zh.md`、`PRD.md`、`SECURITY.md`、`CHANGELOG.md`、`HANDOFF.md` 与 `graphify-out/`；新增 2 项单测并扩充 `runner` 回归断言。`main` pytest **158 passed / exit 0**，两条 CI 同等 Ruff 检查 exit 0，`gitleaks` 0 leaks。
+  - 2026-12-10（`auto_relay=False` 零后台配额轮询防 `VALIDATION_REQUIRED`）：基准 `e9135e0`（分支 `hub-private-auth`），Linux / Python 3.12.3，`.venv` 隔离环境；改动 `agy_multi/runner.py`、`tests/test_runner.py`、`CHANGELOG.md`、`HANDOFF.md` 与 `graphify-out/`；新增 1 项回归用例。pytest **159 passed / exit 0**，两条 CI 同等 Ruff 检查 exit 0，`gitleaks` 0 leaks。
   - 2026-12-10（`inherit_profile_config` 误删已有 profile OAuth Token 修复 + `plugins` 保留 + `sync_global_gemini_config` 并发/同路径保护 + 假 Argon/配额降频与订阅 6h 缓存过期修复）：基准 `ffcdf17`（分支 `main`），Linux / Python 3.12.3，`.venv` 隔离环境；改动 `agy_multi/{utils,usage,runner}.py`、`tests/{test_manager,test_usage}.py`、`CHANGELOG.md`、`HANDOFF.md` 与 `graphify-out/`；pytest **155 passed / exit 0**（含 JS `node --check`），两条 CI 同等 Ruff 检查 exit 0；未重启常驻看板/旧 `agy-multi run` 进程。
   - 2026-12-09（无 Mock 真实子进程接力闭环 E2E 测试）：基准 `65aec51`，Linux / Python 3.12.3，`.venv` 隔离环境；新增 `test_real_subprocess_sigusr1_presence_lock_and_sigint_escalation_e2e` 实跑真实 `/proc/<pid>/fd`、`SIGUSR1`、`SIGINT` 二次升级、`exit 130` 与 SQLite WAL 备份接续。pytest **151 passed / exit 0**，两条 CI 同等 Ruff 检查 exit 0，`gitleaks protect --staged` exit 0。
   - 2026-12-09（`SessionRunner` 接力 `SIGINT` 误判中断修复与 TUI 退出升级）：基准 `5a35777`，Linux / Python 3.12.3，`.venv` 隔离环境；新增 1 项回归用例。pytest **150 passed / exit 0**，两条 CI 同等 Ruff 检查 exit 0，`gitleaks protect --staged` exit 0。
@@ -57,6 +59,7 @@ GitHub：`https://github.com/awu5425/agy-multi.git`（ops 单向同步副本）
 | **v1.5.5** | ✅ 已发布 | 修复 Tailscale MagicDNS（`*.ts.net`）与短主机名 403 阻断，放行 WireGuard CGNAT 客户端直连 |
 | **v1.6.0** | ✅ 已发布 | 细粒度模型配额监控（Gemini 4 Argon / 3.8 Flash / Claude 5.5/4.6）、Argon周额度校准、Token模型趋势曲线与数据脱敏 |
 | **v1.6.1** | ✅ 已发布 | Gemini 模型周配额 (Weekly Quota) 识别修复、Dashboard 连接中断异常捕获、前端 JS 静态校验及单测覆盖 |
+| **v1.6.2** | ✅ 已发布 | 接入官方 CLI `/usage` 独立提取 `Gemini 4 Argon` 周限额、`agy-multi usage` 默认 Argon 列、并发与 30s 缓存 |
 | **Hub 接入** | ✅ 已就绪 | 根目录完成入库规范对齐：补充 `.gitignore`、`.env.example`、规则仓标准引用与交接文件标准化 |
 
 ---
@@ -71,7 +74,7 @@ GitHub：`https://github.com/awu5425/agy-multi.git`（ops 单向同步副本）
 ## 文件清单与结构
 
 - `agy_multi/`：核心模块代码（`cli.py`、`manager.py`、`runner.py`、`server.py`、`usage.py`、`utils.py`）
-- `tests/`：完整自动化回归测试套件（155 个用例）
+- `tests/`：完整自动化回归测试套件（`main` 158 个用例）
 - `pyproject.toml`：项目元数据与版本权威位置（v1.6.2）
 - `graphify-out/`：项目代码知识图谱（`GRAPH_REPORT.md`、`graph.json`）
 - `CHANGELOG.md`：Keep a Changelog 格式完整版本历史

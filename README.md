@@ -8,7 +8,7 @@ Concurrent multi-account isolation & real-time usage dashboard for Google Antigr
 [![Python: 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://python.org)
 [![Platform: Linux | Windows | macOS](https://img.shields.io/badge/Platform-Linux%20%7C%20Windows%20%7C%20macOS-green.svg)](https://github.com/awu5425/agy-multi)
 [![Release](https://img.shields.io/github/v/release/awu5425/agy-multi?color=green)](https://github.com/awu5425/agy-multi/releases)
-[![Tests](https://img.shields.io/badge/tests-101%20passed-brightgreen.svg)](tests)
+[![Tests](https://img.shields.io/badge/tests-158%20passed-brightgreen.svg)](tests)
 [![GitHub stars](https://img.shields.io/github/stars/awu5425/agy-multi?style=social)](https://github.com/awu5425/agy-multi)
 
 [English](README.md) | [简体中文](README_zh.md)
@@ -103,11 +103,12 @@ agy-multi creds --save    # auto-extract official credentials from local agy bin
 ## How the relay works
 
 1. **Launch & readiness** — `agy-auto` scores every idle profile by available quota and starts on the best one.
-2. **Runtime watchdog** — background monitor polls the official quota API; when remaining quota ≤ your reserve buffer (default 0%, recommended 5%), handover triggers.
-3. **Graceful save** — the session is gracefully interrupted, then SQLite is backed up page-by-page via the official Online Backup API. No WAL corruption, no naive file copies.
-4. **Smart target selection** — only profiles with zero active PIDs are eligible; an account busy in another terminal is never picked.
-5. **Seamless relaunch & workspace isolation** — conversation DB, metadata and Brain artifacts transfer over; live active sessions are bound via `/presence/<cid>.lock` and workspace paths so switching accounts never crosses into another project's conversation or hijacks another project's terminal pane. If a subagent (such as a read-only `research` subagent) was the most recently active entry, relay automatically walks `parent_conversation_id` back to the top-level root conversation.
-6. **Safe exit** — while waiting out a cooldown, the supervisor exits cleanly (code 0) if the session was taken over elsewhere. No split-brain.
+2. **Runtime watchdog** — background monitor polls quota every **180s** (decoupled from the **10s** local FD/title/sentinel loop); when remaining quota ≤ your reserve buffer (default 0%, recommended 5%), handover triggers. When `auto_relay` is disabled (`agy-multi config --no-auto-relay` or Dashboard Settings), both pre-launch and background quota polling stop completely to avoid cold-starting `agy -p /usage` probes, while local session tracking, pane titles, and manual dashboard relays stay active.
+3. **Anti-risk-control quota cache & circuit-breaker** — quota queries share an atomic `0600` cross-process disk cache (`.agy_multi_quota_cache.json`, **180s TTL**), per-account single-flight locks, `max_workers=2` concurrency, **6h** `loadCodeAssist` tier caching, and skip redundant `fetchAvailableModels` when CLI `/usage` returns complete Gemini + Claude groups. Any `VALIDATION_REQUIRED` (`403`) or `HTTP 429` immediately circuit-breaks follow-up host/endpoint calls for **10m** / **5m** (`VERIFICATION_REQUIRED`, excluded from auto-relay targets and auto-cleared on re-login). Dashboard auto-refresh defaults to **60s** (`30s` `visibilitychange` throttle).
+4. **Graceful save** — the session is gracefully interrupted, then SQLite is backed up page-by-page via the official Online Backup API. No WAL corruption, no naive file copies.
+5. **Smart target selection** — only profiles with zero active PIDs, visible on dashboard (`show_on_dashboard`), and not in verification/region restriction are eligible; an account busy in another terminal is never picked.
+6. **Seamless relaunch & workspace isolation** — conversation DB, metadata and Brain artifacts transfer over; live active sessions are bound via `/presence/<cid>.lock` and workspace paths so switching accounts never crosses into another project's conversation or hijacks another project's terminal pane. If a subagent (such as a read-only `research` subagent) was the most recently active entry, relay automatically walks `parent_conversation_id` back to the top-level root conversation.
+7. **Safe exit** — while waiting out a cooldown, the supervisor exits cleanly (code 0) if the session was taken over elsewhere. No split-brain.
 
 > Every relay takes an exclusive cross-platform file lock (`relay.lock` via `msvcrt.locking` on Windows and `fcntl.flock` on POSIX), so even simultaneous triggers can't race each other.
 
@@ -173,6 +174,8 @@ agy-multi login 1                     # one-time Google OAuth flow (token stored
 agy-multi add coder coder@ex.com -d "Refactoring lead"
 agy-multi edit 2 --name coder-pro --email newcoder@ex.com
 agy-multi clone 1 newcoder           # clone profile config (skills, mcp, settings) via safe junction/symlink
+agy-multi inherit 2 --from host      # sync skills/mcp/plugins/settings into an existing profile (preserves OAuth tokens)
+agy-multi remove 2 [--delete-data]   # remove profile(s) from registry & refresh shortcuts (alias rm/del)
 agy-multi run [profile]               # same as agy-auto
 agy-multi tab [profile] [-p DIR]       # launch inside a new Orca or Windows Terminal tab (worktree-aware)
 agy-multi split [profile] [--split v|h] # launch inside Orca or Windows Terminal split pane
@@ -185,6 +188,8 @@ agy-multi relay --list-candidates     # quota scores, 5H status, idle state of t
 agy-multi refresh [id] [-f]           # inspect token health and proactively refresh expired OAuth tokens
 agy-multi config                      # view config
 agy-multi config --min-buffer 5       # reserve buffer % (0–50); accounts at/below it trigger handover
+agy-multi config --auto-relay         # enable automatic takeover & background quota polling (default)
+agy-multi config --no-auto-relay      # disable auto-takeover & stop background quota polling (manual relay only)
 agy-multi config --on-no-target pause # pause (default: exact countdown, auto-wake) | burn_buffer (spend to 429)
 agy-multi creds [--save]              # inspect or auto-discover & save OAuth credentials for 24/7 background refresh
 agy-multi server [-d] [--status] [--stop] # dashboard server (supports background daemon on Linux & Windows)

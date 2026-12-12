@@ -1,8 +1,8 @@
 # 产品需求与架构设计文档 (PRD)
 
 **项目名称**：`agy-multi` — Antigravity (agy) 多账号并发隔离管理与用量监控系统  
-**文档版本**：与软件 v1.5.1 对齐  
-**更新日期**：2026-09-26  
+**文档版本**：与软件 v1.6.2+ (Unreleased) 对齐  
+**更新日期**：2026-12-12  
 **状态**：已实施 (Implemented)  
 
 ---
@@ -47,19 +47,19 @@ flowchart TD
         P4 --> T4["专属 OAuth Token\n专属 SQLite 会话库\n独立 日志与缓存"]
     end
 
-    subgraph "开发环境穿透区 (软链共享)"
-        Host --> S1[".gitconfig / .ssh 密钥"]
+    subgraph "开发环境与安全共享区 (按白名单软链共享；严格排除 .ssh/.gnupg/.aws 等敏感目录)"
+        Host --> S1[".gitconfig（非凭据配置）"]
         Host --> S2[".local / bin 工具链"]
         Host --> S3["workspace 项目工作区"]
-        Host --> S4[".gemini/config/hooks (Herdr 监控原生透传)"]
+        Host --> S4[".gemini/config: skills / plugins / hooks / mcp_config.json（透传监控与插件）"]
     end
 ```
 
 ### 2.2 核心技术机制
 1. **独立登录态与存储**：
    每个 Profile 独立持有 `.gemini/antigravity-cli/antigravity-oauth-token` 与 `conversations/*.db`，彻底消除并发写锁冲突与串号问题。
-2. **透明环境穿透**：
-   通过 `sync_profile_environment` 自动将宿主根目录下的配置文件以软链接形式挂载进各 Profile 目录，保持 Git 身份、SSH 鉴权与环境变量无感知一致。
+2. **白名单环境穿透与敏感目录隔离**：
+   通过 `sync_profile_environment` 与 `sync_global_gemini_config` 按白名单将宿主非敏感配置（如 `.gitconfig`、`skills`、`plugins`、`hooks`、`mcp_config.json`、`hooks.json`）软链或 Junction 至各 Profile，同时严格排除 `.ssh`、`.gnupg`、`.gpg`、`.aws`、`.azure`、`.kube`、`.docker`、`.netrc`、`.vault-token` 与 `.git-credentials`；`inherit_profile_config()` 默认保留目标已有的 OAuth Token（仅强制清理指向源目录的跨源软链凭据）。
 3. **Herdr 监控原生兼容**：
    主动穿透 `~/.gemini/config/hooks`，在 `herdr` 多 Pane 并发运行时，侧边栏能够精准捕获每个 Pane 中 Agent 的思考、执行与空闲状态。
 4. **真实家目录防退化机制 (`AGY_REAL_HOME`)**：
@@ -95,9 +95,12 @@ sequenceDiagram
 
 用量分两路，互不替代：
 
-- **本地历史**：只读 `conversations/*.db`，解码 steps 里的 Protobuf 元数据，得到请求数和 Token。这一路不把对话内容发到项目自己的服务器。
-- **官方实时配额**：用该 Profile 已有的 access token 调用 `retrieveUserQuotaSummary`，读取 Gemini 与 Claude/GPT 的周额度、5 小时额度。令牌过期时在后台用 refresh token 刷新，页面不展示令牌到期时间。
-- **订阅档**：同一次刷新里调用 `loadCodeAssist`，把 `paidTier` / `currentTier` 收成 Free、Pro、Ultra。接口没有会员账单截止日期。
+- **本地历史与跨机聚合**：只读 `conversations/*.db`，解码 steps 里的 Protobuf 元数据，得到请求数、模型分布与 Token 细分（含子代理独立计入，接力时自动回溯顶层根会话）。并通过 `agy-multi peer` / `GET /api/usage/export` 支持跨主机只读主动 Pull 聚合（本地 `0600` 原子缓存），不上传对话正文或 OAuth 凭证。
+- **官方实时配额与防风控机制**：
+  - 优先通过官方 `agy --output-format json -p "/usage"`（12s 超时）获取高保真分组配额（含独立 `Gemini 4 Argon` 周限额与 `Gemini` / `Claude & GPT` 组）；仅在必要时降级至 `retrieveUserQuotaSummary` / `fetchAvailableModels`（CLI 已返回完整 Gemini + 3P 组时跳过冗余 `fetchAvailableModels`）。
+  - **跨进程共享缓存与降频**：配额快照与退避状态以 `0600` 原子写入 `.agy_multi_quota_cache.json`（**180s TTL**），并在进程内配合按账号 single-flight 锁与 `get_all_usage` `max_workers=2` 并发限制；`SessionRunner` 将配额轮询间隔解耦为 **180s**（本地 `/proc/<pid>/fd` `presence/*.lock` 追踪、标题同步与 Sentinel IPC 仍保持 **10s**/250ms 响应）；当 `auto_relay=False` 时完全跳过启动前与后台配额轮询；Web 看板自动刷新周期为 **60s**（`visibilitychange` 30s 节流）。
+  - **风控熔断退避**：无论 CLI 还是 REST（包括 `loadCodeAssist`）命中 HTTP `403 VALIDATION_REQUIRED` 或 `HTTP 429`，立即中止后续 host/endpoint 请求，分别写入 **10 分钟** / **5 分钟**跨进程退避（`VERIFICATION_REQUIRED` 状态不误判为 `REGION_PENDING`，自动排除出接力目标，重新登录更新 Token 文件 mtime 后自动解除）。
+- **订阅档**：使用 `loadCodeAssist` 把 `paidTier` / `currentTier` 收成 Free、Pro、Ultra（附带 **6 小时**内存与磁盘缓存，且同样接入 `403/429` 熔断退避）。接口没有会员账单截止日期。
 
 ### 3.2 核心业务指标定义
 | 维度 | 指标项 | 说明 |
@@ -163,11 +166,14 @@ Google AI Pro 采用 5 小时滑动窗口（Rolling Window）限制配额。系�
 | `agy-multi login` | `<ID\|Name>` | 触发指定 Profile 的一次性 Google OAuth 浏览器认证 |
 | `agy-multi add` | `<name> <email> [-d desc] [--id ID]` | 注册新 Profile 并初始化沙箱目录 |
 | `agy-multi clone` | `<src> <dst>` | 克隆 Profile 配置（skills/mcp/settings，采用免提权 Junction 或软链） |
+| `agy-multi inherit` | `<target> [--from src]` | 向已有 Profile 同步非凭据配置（保留已有 OAuth Token） |
 | `agy-multi edit` | `<ID\|Name> [--name N] [--email E] [--region-restricted]` | 修改别名、邮箱、描述，或标记地区受限 |
+| `agy-multi remove` | `<ID\|Name>... [--delete-data]` | 从注册表安全移除账号并刷新快捷脚本（别名 `rm`/`del`） |
 | `agy-multi install` | 无 | 生成并同步全局 `agy-N` 快捷命令与原生 Windows `.cmd` 脚本到 `~/.local/bin` |
-| `agy-multi relay` | `[conversation_id] [--from] [--to]` | 把会话迁到另一个有额度的 Profile 并继续 |
+| `agy-multi relay` | `[conversation_id] [--from] [--to]` | 把会话迁到另一个有额度的 Profile 并继续（自动回溯根会话） |
 | `agy-multi refresh` | `[id] [-f\|--force]` | 检查 Token 健康度并主动刷新即将过期的凭据 |
-| `agy-multi config` | `--min-buffer` `--auto-relay` `--on-no-target` | 查看或修改保底余量、自动接管、无目标时的策略 |
+| `agy-multi config` | `--min-buffer` `--auto-relay` `--no-auto-relay` `--on-no-target` | 查看或修改保底余量、自动接管（关闭即停后台轮询）、无目标兜底策略 |
+| `agy-multi peer` | `add\|list\|sync\|remove\|export` | 跨主机只读主动 Pull 聚合（Desktop / IDE / CLI 用量合并展示） |
 | `agy-multi creds` | `--save` | 从本机 `agy` 发现 OAuth 客户端配置并写到本机环境文件，不写入仓库 |
 
 ---
@@ -186,12 +192,13 @@ Google AI Pro 采用 5 小时滑动窗口（Rolling Window）限制配额。系�
 ## 6. 质量保证与测试体系
 
 ### 6.1 自动化测试矩阵 (`pytest`)
-测试在 `tests/test_creds.py`、`tests/test_manager.py`、`tests/test_runner.py`、`tests/test_server.py`、`tests/test_usage.py`、`tests/test_windows.py` 以及专门的 `tests/test_audit_fixes.py`。
-共计 **101 个自动化单元测试**，100% PASS，完整覆盖：
-- Profile 生命周期、配置克隆继承与安全边界；
-- 会话接力、SQLite 在线热备份与跨账号迁移；
-- 官方配额可用性判定与 5H/周额停用联动；
-- Web 看板鉴权、CORS 精确判定、CSRF 防护、候选过滤与就地接力调度；
+测试分布于 `tests/` 目录（`test_audit_fixes.py`、`test_creds.py`、`test_manager.py`、`test_principal_hardening.py`、`test_remote_peers.py`、`test_runner.py`、`test_server.py`、`test_usage.py`、`test_windows.py`）。
+`main` 分支共计 **158 个自动化单元测试**，100% PASS，完整覆盖：
+- Profile 生命周期、配置克隆/继承保留已有 OAuth Token 与敏感目录隔离边界；
+- 会话接力、`presence/*.lock` 实时会话绑定、跨工作区防劫持、子代理根会话回溯与 SQLite 在线热备份；
+- 官方配额/Argon 独立周限额判定、5H/周额停用联动、180s 跨进程缓存、`VALIDATION_REQUIRED`/`429` 熔断退避、`auto_relay=False` 零后台配额轮询；
+- 跨主机主动 Pull 聚合（`peer export` / 离线快照缓存 / Token 脱敏）；
+- Web 看板鉴权、CORS 精确判定、CSRF 防护、候选过滤、就地接力调度及嵌入式 JS `node --check` 语法校验；
 - Windows 原生平台特性：NTFS 免特权目录联接、Win32 进程安全探活、`msvcrt` 排他文件并发锁、Sentinel 哨兵文件 IPC、Windows Terminal / Orca 命令行映射及终端退出模式自愈；
 - 外审安全加固：B1/S1-S5 漏洞回归、安全原子文件权限写入（`secure_write`）、敏感 Token 自动脱敏重定向与 Cookie HttpOnly。
 
@@ -199,16 +206,12 @@ Google AI Pro 采用 5 小时滑动窗口（Rolling Window）限制配额。系�
 
 ## 7. 已交付与后续规划
 
-**v1.5.2 已交付核心功能**：
-- **安全加固与外审修复**：P0 初始化崩溃（B1）、CORS 精准 IP/Tailscale 鉴权（S1）、POST CSRF & DNS Rebinding 防护（S2）、LAN 权限收敛（S3）、会话白名单与命令防注入（S4）、请求体限制（S5）；
-- **Token 泄漏面收敛与权限竞态根除**：Cookie 启用 HttpOnly、Query Token 首次鉴权 302 自动脱敏重定向、`os.open(0o600)` 底层安全写入；
-- **全平台质量工程**：引入 Ruff 静态检查，修复闭包捕获与死代码，测试套件扩增至 101 项全量通过；
-- Linux & Windows 双平台原生运行支持与 100% 账号凭据沙箱隔离；
-- Orca 客户端与 Windows Terminal 分屏、标签管理与全生命周期自动标题同步；
-- 终端退出模式自愈（`restore_terminal`）与主动中断退出防劫持；
-- 双层平滑就地接力（Supervisor IPC + 终端复用器智能注入）与 Web 看板高科技流光动效；
-- 7×24h 启动与接力前主动 Token 自动刷新与后台守护常驻模式（`-d`）；
-- 全平台 101 项全量自动化测试套件与 GitHub Actions CI/CD 流水线。
+**v1.6.2 + Unreleased 已交付核心演进**：
+- **防风控与配额机制重构（Unreleased）**：`180s` 跨进程磁盘缓存（`.agy_multi_quota_cache.json`）与 single-flight 锁、`max_workers=2` 并发收敛、CLI 完整返回时跳过冗余 `fetchAvailableModels`、`loadCodeAssist` 6h 缓存与 `403/429` 熔断、`VALIDATION_REQUIRED`（10m）/ `429`（5m）跨进程退避与前后端 `VERIFICATION_REQUIRED` 状态完整处理、`auto_relay=False` 彻底跳过启动前与后台配额轮询、Web 看板 `60s` 刷新与 `inherit` 保留已有 OAuth Token；
+- **多项目/子代理接力防误切（Unreleased）**：`/presence/<cid>.lock` 常驻会话绑定、子代理向上回溯根主会话、严格工作区与分屏 `cwd` 隔离、统一「项目名 · 智能体账号」终端标题与 `agy-multi remove`；
+- **v1.6.0–v1.6.2**：细粒度模型配额（独立 `Gemini 4 Argon` 周限额、`Gemini 3.8 Flash`、`Claude 5.5/4.6`）、今日按小时趋势与跨主机主动 Pull 用量聚合；
+- **v1.5.x**：Linux & Windows 原生双平台与 Orca/Windows Terminal 深度集成、主动 Token 自动刷新、安全加固与外审修复（B1/S1-S5）、Cloudflare/Tailscale 隧道安全边界；
+- 全平台自动化测试套件与 GitHub Actions CI/CD（pytest + Ruff）。
 
 **后续规划**：
 - 配额恢复后的系统原生桌面通知或可选 Webhook 广播；

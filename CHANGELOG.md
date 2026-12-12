@@ -19,6 +19,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - 修复 `tests/test_windows.py::test_set_terminal_pane_title` 未隔离 `HC_TERMINAL_ID` / `HERDR_*` 等环境变量导致本地跑测污染当前窗格标题的问题。
 
 ### Fixed
+- **关闭自动接管 (`auto_relay=False`) 时彻底停止后台配额轮询，避免冷启 `agy -p /usage` 诱发 Google `VALIDATION_REQUIRED` 风控**:
+  - [runner.py](agy_multi/runner.py)：当 `self.auto_relay` 为 `False` 时，`_run_loop()` 跳过启动前配额探测，`_watchdog_loop()` 跳过定时 `get_profile_usage()` 轮询（避免每 3 分钟冷启动并发 `agy -p /usage` 进程刷 `loadCodeAssist`），仅保留本地 `/proc/<pid>/fd` 会话追踪、窗格标题更新与看板手动接力信号响应；并清理 `_watchdog_loop()` 中已被前置 `continue` 屏蔽的不可达死分支。
+  - [cli.py](agy_multi/cli.py)、[usage.py](agy_multi/usage.py)：对齐 `--no-auto-relay` 帮助说明、CLI 状态输出与看板设置弹窗文案（明确关闭后停止后台配额轮询、保留本地追踪与手动接力）。
+  - 回归测试 `test_session_runner_skips_quota_polling_when_auto_relay_disabled`（[test_runner.py](tests/test_runner.py)）覆盖 `_watchdog_loop()` 与 `_run_loop()` 启动前均零配额轮询。
+- **补齐 `loadCodeAssist` 熔断退避与 `VERIFICATION_REQUIRED` 前后端展示/禁用链路**:
+  - [usage.py](agy_multi/usage.py)：`fetch_subscription()` 接入 `api_state`，遇 HTTP `403 VALIDATION_REQUIRED` 或 `HTTP 429` 时立即中止第二 host 重试并触发 `_record_backoff()` 写入跨进程退避缓存；前端看板补充 `statusVerification` / `relayDisabledVerification` / `relayReasonVerification` 中英文词条，并将 `VERIFICATION_REQUIRED` 接入账号卡片禁用态、胶囊状态、手动接力按钮禁灰、候选过滤及账号管理表（优先于 `refreshable` 显示）。
+  - [cli.py](agy_multi/cli.py)：`cmd_status` 与 `cmd_usage` 适配 `VERIFICATION_REQUIRED` 提示与黄色预警高亮。
+  - 新增回归测试 `test_fetch_subscription_validation_required_and_429_circuit_break` 与 `test_dashboard_renders_verification_required_state`（[test_usage.py](tests/test_usage.py)）。
+  - 同步更新 [README.md](README.md)、[README_zh.md](README_zh.md)、[PRD.md](PRD.md)、[SECURITY.md](SECURITY.md) 与 [HANDOFF.md](HANDOFF.md)。
 - **修复 `agy-multi inherit` 同步配置时误删已有已登录 profile 的 OAuth Token 缺陷**:
   - **保护已有账号登录态**（[utils.py](agy_multi/utils.py)）：`inherit_profile_config()` 新增 `clean_existing_credentials: bool = False` 参数，同步配置到已登录 profile 时不再无条件 `unlink()` 目标自身的 `antigravity-oauth-token` / `jetski-standalone-oauth-token` / `oauth_creds.json` / `google_accounts.json`；同时保留跨源软链凭据强制清理红线（若目标凭据为指向 `source_gemini_dir` 的软链则依然强制移除）。
   - **保留 `config.json` 中的 `plugins` 开关与启动时共享配置软链**（[utils.py](agy_multi/utils.py)、[runner.py](agy_multi/runner.py)）：`inherit_profile_config()` 继承 `config.json` 时在剥离 `remoteControlHostname`/`remoteControlSecret` 的同时保留 `plugins` 字段；`sync_global_gemini_config()` 在 `SessionRunner` 启动 profile 时按白名单将宿主 `skills` / `plugins` / `hooks` / `mcp_config.json` / `hooks.json` 软链到缺失或空占位路径，绝不触碰凭据文件。
