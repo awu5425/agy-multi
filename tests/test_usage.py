@@ -559,13 +559,21 @@ def test_normalize_model_family():
 
     assert normalize_model_family("gemini-4-neon-high") == "Gemini 4 Neon"
     assert normalize_model_family("gemini-4-neon-xhigh") == "Gemini 4 Neon"
+    assert normalize_model_family("Gemini Neon (High)") == "Gemini 4 Neon"
     assert normalize_model_family("gemini-pro-orchestrator-neon") == "Gemini 4 Neon"
     assert normalize_model_family("gemini-4-carbon-high") == "Gemini 4 Carbon"
+    assert normalize_model_family("Gemini Carbon (High)") == "Gemini 4 Carbon"
     assert normalize_model_family("gemini-pro-orchestrator") == "Gemini 4 Carbon"
     assert normalize_model_family("gemini-4-argon") == "Gemini 4 Argon"
     assert normalize_model_family("gemini-4-argon-thinking") == "Gemini 4 Argon"
     assert normalize_model_family("gemini-pro-orchestrator-g1-pro") == "Gemini 4 Argon"
+    assert normalize_model_family("gemini-helium") == "Gemini Helium"
+    assert normalize_model_family("gemini-helium-high") == "Gemini Helium"
+    assert normalize_model_family("gemini-helium-xhigh") == "Gemini Helium"
+    assert normalize_model_family("gemini-4-helium") == "Gemini Helium"
+    assert normalize_model_family("Gemini Helium (High)") == "Gemini Helium"
     assert normalize_model_family("gemini-4-hydrogen-high") == "Gemini 4 Hydrogen"
+    assert normalize_model_family("Gemini Hydrogen (High)") == "Gemini 4 Hydrogen"
     assert normalize_model_family("gemini-3.8-flash-high") == "Gemini 3.8 Flash"
     assert normalize_model_family("gemini-3.8-flash") == "Gemini 3.8 Flash"
     assert normalize_model_family("claude-opus-5-5-high") == "Claude Models"
@@ -2196,6 +2204,209 @@ def test_dashboard_renders_verification_required_state():
                 assert chk.returncode == 0, f"Script syntax error:\n{chk.stderr}"
             finally:
                 Path(tf_path).unlink(missing_ok=True)
+
+
+def test_free_tier_helium_weekly_only_no_fake_claude_or_5h(tmp_path, monkeypatch):
+    """Free-tier CLI /usage returns only Gemini Models (Helium + Hydrogen) with gemini-weekly only.
+    Must skip fetchAvailableModels, avoid fabricating Claude or 5H buckets/rows, format usability
+    without '5H:', include 'Gemini Helium' in dashboard chart colors/order, and emit valid JS."""
+    import json
+    import re
+    import shutil
+    import subprocess
+    import tempfile
+    import urllib.request
+    from pathlib import Path
+    import agy_multi.usage as usage_mod
+
+    usage_mod._QUOTA_CACHE.clear()
+    pdir = tmp_path / "free_helium"
+    cli = pdir / ".gemini" / "antigravity-cli"
+    cli.mkdir(parents=True)
+    (cli / "antigravity-oauth-token").write_text(
+        json.dumps({"token": {"access_token": "mock-access-free", "expiry": "2099-01-01T00:00:00Z"}}),
+        encoding="utf-8",
+    )
+
+    urls_called = []
+
+    def fake_cli(_pdir):
+        return {
+            "groups": [
+                {
+                    "displayName": "Gemini Models",
+                    "description": "Models within this group: Gemini Helium, Gemini Hydrogen",
+                    "buckets": [
+                        {
+                            "bucketId": "gemini-weekly",
+                            "displayName": "Weekly Limit Remaining",
+                            "window": "weekly",
+                            "remainingFraction": 0.72,
+                            "resetTime": "2026-12-27T15:23:55Z",
+                        }
+                    ],
+                }
+            ]
+        }
+
+    class MockResp:
+        def __init__(self, obj):
+            self._b = json.dumps(obj).encode()
+
+        def read(self):
+            return self._b
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            pass
+
+    def mock_urlopen(req, *args, **kwargs):
+        urls_called.append(req.full_url)
+        if "loadCodeAssist" in req.full_url:
+            return MockResp({"currentTier": {"id": "free-tier"}})
+        raise AssertionError(f"Unexpected REST call for Free CLI /usage: {req.full_url}")
+
+    monkeypatch.setattr(usage_mod, "_fetch_via_cli", fake_cli)
+    monkeypatch.setattr(urllib.request, "urlopen", mock_urlopen)
+
+    res = usage_mod.fetch_official_quota(pdir, use_cache=True)
+    assert res["available"] is True
+    assert res["subscription"]["tier"] == "FREE"
+    assert len(urls_called) == 1 and "loadCodeAssist" in urls_called[0]
+    assert "claude_gpt" not in res["groups"]
+    assert "gemini-5h" not in res["groups"]["gemini"]["buckets"]
+    assert len(res["models"]) == 1
+    g_model = res["models"][0]
+    assert g_model["displayName"] == "Gemini"
+    assert g_model["has5h"] is False
+    assert g_model["remaining5hPct"] is None
+    assert g_model["remainingWkPct"] == 72.0
+    assert g_model["tagDescription"] == "Models within this group: Gemini Helium, Gemini Hydrogen"
+
+    monkeypatch.setattr(usage_mod, "fetch_official_quota", lambda _p: res)
+    u = usage_mod.get_profile_usage({
+        "id": "1",
+        "name": "free_helium",
+        "email": "free@example.com",
+        "auth": {"is_valid": True},
+        "active_pids": [],
+        "profile_dir": str(pdir),
+    })
+    assert "5H:" not in u["usability"]["label"]
+    assert "5小时" not in u["usability"]["reason"]
+    assert "72%" in u["usability"]["label"]
+
+    html = usage_mod.render_html_dashboard({
+        "accounts": [u],
+        "totals": {"stats_5h": {}, "stats_7d": {}, "stats_all": {}},
+    })
+    assert "'Gemini Helium': '#f472b6'" in html
+    assert "'Gemini Helium', 'Gemini 4 Hydrogen'" in html
+    assert "hasGemini5h" in html
+    assert "includeClaudeFallback" in html
+
+    scripts = re.findall(r"<script>(.*?)</script>", html, re.DOTALL)
+    assert len(scripts) >= 1
+    node_bin = shutil.which("node")
+    if node_bin:
+        for script_content in scripts:
+            with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as tf:
+                tf.write(script_content)
+                tf_path = tf.name
+            try:
+                chk = subprocess.run([node_bin, "--check", tf_path], capture_output=True, text=True)
+                assert chk.returncode == 0, f"Script syntax error:\n{chk.stderr}"
+            finally:
+                Path(tf_path).unlink(missing_ok=True)
+
+
+def test_pro_tier_2026_12_helium_shared_pool(tmp_path, monkeypatch):
+    """Live 2026-12 Pro CLI /usage layout (Neon/Carbon/Helium/Hydrogen + Claude 5.5) yields
+    ['gemini-models', 'claude-models-5-5'], has5h True, Pro label, and preserves live tagDescription."""
+    import json
+    import urllib.request
+    import agy_multi.usage as usage_mod
+
+    usage_mod._QUOTA_CACHE.clear()
+    pdir = tmp_path / "pro_helium"
+    cli = pdir / ".gemini" / "antigravity-cli"
+    cli.mkdir(parents=True)
+    (cli / "antigravity-oauth-token").write_text(
+        json.dumps({"token": {"access_token": "mock-access-pro", "expiry": "2099-01-01T00:00:00Z"}}),
+        encoding="utf-8",
+    )
+
+    live_desc = (
+        "Models within this group: Gemini Neon, Gemini Carbon, Gemini Helium, "
+        "Gemini Hydrogen, Orchestrator (Neon), Orchestrator (Carbon)"
+    )
+
+    def fake_cli(_pdir):
+        return {
+            "groups": [
+                {
+                    "displayName": "Gemini Models",
+                    "description": live_desc,
+                    "buckets": [
+                        {
+                            "bucketId": "gemini-weekly",
+                            "window": "weekly",
+                            "remainingFraction": 0.22,
+                            "resetTime": "2026-12-21T04:14:30Z",
+                        },
+                        {
+                            "bucketId": "gemini-5h",
+                            "window": "5h",
+                            "remainingFraction": 0.56,
+                            "resetTime": "2026-12-20T16:26:36Z",
+                        },
+                    ],
+                },
+                {
+                    "displayName": "Claude and GPT models",
+                    "description": "Models within this group: Claude Opus 5.5, Claude Sonnet 5.5",
+                    "buckets": [
+                        {"bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 1.0},
+                        {"bucketId": "3p-5h", "window": "5h", "remainingFraction": 1.0},
+                    ],
+                },
+            ]
+        }
+
+    class MockResp:
+        def __init__(self, obj):
+            self._b = json.dumps(obj).encode()
+
+        def read(self):
+            return self._b
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            pass
+
+    def mock_urlopen(req, *args, **kwargs):
+        if "loadCodeAssist" in req.full_url:
+            return MockResp({"paidTier": {"id": "g1-pro-tier", "name": "Google AI Pro"}})
+        raise AssertionError(f"Unexpected REST call: {req.full_url}")
+
+    monkeypatch.setattr(usage_mod, "_fetch_via_cli", fake_cli)
+    monkeypatch.setattr(urllib.request, "urlopen", mock_urlopen)
+
+    res = usage_mod.fetch_official_quota(pdir, use_cache=True)
+    assert res["available"] is True
+    assert res["subscription"]["tier"] == "PRO"
+    assert res["subscription"]["label"] == "Pro"
+    assert [m["id"] for m in res["models"]] == ["gemini-models", "claude-models-5-5"]
+    g_model = res["models"][0]
+    assert g_model["has5h"] is True
+    assert g_model["remaining5hPct"] == 56.0
+    assert g_model["remainingWkPct"] == 22.0
+    assert g_model["tagDescription"] == live_desc
+    assert "argon" not in res["groups"]
 
 
 

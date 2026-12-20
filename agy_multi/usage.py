@@ -177,8 +177,9 @@ def parse_step_metadata(data: bytes) -> Dict[str, Any]:
 
 def normalize_model_family(raw: Optional[str]) -> str:
     """Normalize model string into canonical model family display names:
-    'Gemini 4 Neon', 'Gemini 4 Carbon', 'Gemini 4 Argon', 'Gemini 4 Hydrogen',
-    'Gemini 3.8 Flash', 'Claude Models', 'Gemini Pro', 'GPT Models', 'Other'.
+    'Gemini 4 Neon', 'Gemini 4 Carbon', 'Gemini 4 Argon', 'Gemini Helium',
+    'Gemini 4 Hydrogen', 'Gemini 3.8 Flash', 'Claude Models', 'Gemini Pro',
+    'GPT Models', 'Other'.
     """
     if not raw:
         return "Gemini 3.8 Flash"
@@ -189,6 +190,8 @@ def normalize_model_family(raw: Optional[str]) -> str:
         return "Gemini 4 Carbon"
     if "argon" in lower or lower == "gemini-pro-orchestrator-g1-pro":
         return "Gemini 4 Argon"
+    if "helium" in lower:
+        return "Gemini Helium"
     if "hydrogen" in lower:
         return "Gemini 4 Hydrogen"
     if "flash" in lower:
@@ -1138,15 +1141,13 @@ def _fetch_official_quota_locked(
         if api_state["rate_limited"]:
             return _record_backoff("rate_limit")
 
-    # Skip redundant naked-urllib fetchAvailableModels when CLI already returned full Gemini + 3P groups
-    cli_has_gemini_and_3p = False
+    # Skip redundant naked-urllib fetchAvailableModels when CLI already returned a Gemini group
+    cli_has_gemini = False
     if summary_from_cli and isinstance(summary_data, dict) and isinstance(summary_data.get("groups"), list):
         g_names = [str(g.get("displayName") or g.get("name", "")).lower() for g in summary_data["groups"]]
-        cli_has_gemini_and_3p = any("gemini" in n and "argon" not in n for n in g_names) and any(
-            "claude" in n or "gpt" in n for n in g_names
-        )
+        cli_has_gemini = any("gemini" in n and "argon" not in n for n in g_names)
 
-    models_data = None if cli_has_gemini_and_3p else call_api(active_token, "fetchAvailableModels")
+    models_data = None if cli_has_gemini else call_api(active_token, "fetchAvailableModels")
     if api_state["validation_required"]:
         return _record_backoff("validation")
     if api_state["rate_limited"]:
@@ -1232,8 +1233,22 @@ def _fetch_official_quota_locked(
     )
     has_gemini_4_models = (
         "neon" in g_desc_lower
+        or "helium" in g_desc_lower
         or "hydrogen" in g_desc_lower
-        or any("gemini-4-" in k for k in raw_models)
+        or any("gemini-4-" in k or "helium" in k for k in raw_models)
+    )
+    has_authoritative_gemini_group = bool(
+        summary_data
+        and isinstance(summary_data.get("groups"), list)
+        and "gemini" in res["groups"]
+    )
+    has_claude_group = "claude_gpt" in res["groups"]
+    include_claude = has_claude_group or (
+        not has_authoritative_gemini_group
+        and (
+            sub_tier != "FREE"
+            or any(tok in k for k in raw_models for tok in ("claude", "opus", "sonnet"))
+        )
     )
     has_dedicated_argon_group = "argon" in res.get("groups", {})
     has_shared_gemini_pool = (
@@ -1264,12 +1279,14 @@ def _fetch_official_quota_locked(
         subscription["variant"] = "JIO"
 
     # Defaults from aggregate groups if present
-    g_5h = res.get("groups", {}).get("gemini", {}).get("buckets", {}).get("gemini-5h", {})
+    gemini_buckets = res.get("groups", {}).get("gemini", {}).get("buckets", {})
+    g_5h = gemini_buckets.get("gemini-5h", {})
     def_g_rem = g_5h.get("remainingFraction", 1.0)
     def_g_reset = g_5h.get("resetTime")
     def_g_rts = g_5h.get("resetTs")
 
-    g_wk = res.get("groups", {}).get("gemini", {}).get("buckets", {}).get("gemini-weekly", {})
+    g_wk = gemini_buckets.get("gemini-weekly", {})
+    gemini_has_5h = bool(g_5h) if (has_authoritative_gemini_group and gemini_buckets) else True
     def_g_wk_rem = g_wk.get("remainingFraction", def_g_rem)
     def_g_wk_reset = g_wk.get("resetTime")
     def_g_wk_rts = g_wk.get("resetTs")
@@ -1330,28 +1347,44 @@ def _fetch_official_quota_locked(
     def _build_flash_model(sort_order: int, recommended: bool) -> Dict[str, Any]:
         flash_rem, flash_rt, flash_rts = _extract_q(
             ["gemini-3.8-flash-tiered", "gemini-3.8-flash-high", "gemini-3.8-flash-medium", "gemini-3-flash",
-             "gemini-4-neon-high", "gemini-4-neon-medium", "gemini-4-hydrogen-sonar", "gemini-2.5-pro"],
+             "gemini-4-neon-high", "gemini-4-neon-medium", "gemini-4-carbon-high", "gemini-helium-high",
+             "gemini-helium-medium", "gemini-helium", "gemini-4-hydrogen-sonar", "gemini-2.5-pro"],
             def_g_rem,
             def_g_reset,
         )
         now_ts = time.time()
-        # If resetTime is > 5.5 hours away, server returned weekly limit tier quota, not 5h rolling limit
-        is_flash_weekly = bool(flash_rts and (flash_rts - now_ts > 5.5 * 3600))
-        if is_flash_weekly:
-            flash_wk_rem = flash_rem
-            flash_wk_rt = flash_rt
-            flash_wk_rts = flash_rts
-            is_flash_wk_exhausted = bool(flash_wk_rem <= 0.01)
-            flash_5h_rem = 0.0 if is_flash_wk_exhausted else 1.0
-            flash_5h_rt = None
-            flash_5h_rts = None
-        else:
-            flash_5h_rem = flash_rem
-            flash_5h_rt = flash_rt
-            flash_5h_rts = flash_rts
+        if not gemini_has_5h:
             flash_wk_rem = def_g_wk_rem
             flash_wk_rt = def_g_wk_reset or default_wk_reset
             flash_wk_rts = def_g_wk_rts or default_wk_rts
+            flash_rem_frac = flash_wk_rem
+            flash_rt_out = flash_wk_rt
+            flash_rts_out = flash_wk_rts
+            flash_5h_pct_out = None
+            flash_5h_rts_out = None
+        else:
+            # If resetTime is > 5.5 hours away, server returned weekly limit tier quota, not 5h rolling limit
+            is_flash_weekly = bool(flash_rts and (flash_rts - now_ts > 5.5 * 3600))
+            if is_flash_weekly:
+                flash_wk_rem = flash_rem
+                flash_wk_rt = flash_rt
+                flash_wk_rts = flash_rts
+                is_flash_wk_exhausted = bool(flash_wk_rem <= 0.01)
+                flash_5h_rem = 0.0 if is_flash_wk_exhausted else 1.0
+                flash_5h_rt = None
+                flash_5h_rts = None
+            else:
+                flash_5h_rem = flash_rem
+                flash_5h_rt = flash_rt
+                flash_5h_rts = flash_rts
+                flash_wk_rem = def_g_wk_rem
+                flash_wk_rt = def_g_wk_reset or default_wk_reset
+                flash_wk_rts = def_g_wk_rts or default_wk_rts
+            flash_rem_frac = flash_5h_rem if not is_flash_weekly else flash_wk_rem
+            flash_rt_out = flash_5h_rt or (flash_wk_rt if is_flash_weekly else None)
+            flash_rts_out = flash_5h_rts or (flash_wk_rts if is_flash_weekly else None)
+            flash_5h_pct_out = round(flash_5h_rem * 100, 1)
+            flash_5h_rts_out = flash_5h_rts
 
         is_general_gemini_pool = bool(
             has_separate_argon
@@ -1363,7 +1396,7 @@ def _fetch_official_quota_locked(
             "Gemini" if is_general_gemini_pool else "Gemini 3.8 Flash"
         )
         default_flash_desc = (
-            "Models within this group: Gemini 4 Neon, Gemini 4 Hydrogen, Orchestrator (Neon), Gemini 3.8 Flash"
+            "Models within this group: Gemini Neon, Gemini Carbon, Gemini Helium, Gemini Hydrogen, Orchestrator (Neon), Orchestrator (Carbon)"
             if is_general_gemini_pool
             else "Gemini 3.8 Flash high efficiency model"
         )
@@ -1374,14 +1407,14 @@ def _fetch_official_quota_locked(
             "provider": "Google Gemini",
             "providerCode": "gemini",
             "sortOrder": sort_order,
-            "has5h": True,
+            "has5h": gemini_has_5h,
             "hasWeekly": True,
-            "remainingFraction": flash_5h_rem if not is_flash_weekly else flash_wk_rem,
-            "remainingPct": round((flash_5h_rem if not is_flash_weekly else flash_wk_rem) * 100, 1),
-            "resetTime": flash_5h_rt or (flash_wk_rt if is_flash_weekly else None),
-            "resetTs": flash_5h_rts or (flash_wk_rts if is_flash_weekly else None),
-            "remaining5hPct": round(flash_5h_rem * 100, 1),
-            "reset5hTs": flash_5h_rts,
+            "remainingFraction": flash_rem_frac,
+            "remainingPct": round(flash_rem_frac * 100, 1),
+            "resetTime": flash_rt_out,
+            "resetTs": flash_rts_out,
+            "remaining5hPct": flash_5h_pct_out,
+            "reset5hTs": flash_5h_rts_out,
             "remainingWkPct": round(flash_wk_rem * 100, 1),
             "resetWkTs": flash_wk_rts,
             "resetWkTime": flash_wk_rt,
@@ -1448,7 +1481,9 @@ def _fetch_official_quota_locked(
                 pool_5h_rts = def_g_rts
         else:
             raw_p_rem, raw_p_rt, raw_p_rts = _extract_q(
-                ["gemini-3.8-flash-tiered", "gemini-3.8-flash-high", "gemini-3.8-flash-medium", "gemini-3-flash", "gemini-2.5-pro"],
+                ["gemini-3.8-flash-tiered", "gemini-3.8-flash-high", "gemini-3.8-flash-medium", "gemini-3-flash",
+                 "gemini-4-neon-high", "gemini-4-carbon-high", "gemini-helium-high", "gemini-helium-medium",
+                 "gemini-helium", "gemini-4-hydrogen-sonar", "gemini-2.5-pro"],
                 def_g_rem,
                 def_g_reset,
             )
@@ -1472,29 +1507,42 @@ def _fetch_official_quota_locked(
 
         pool_5h_rem = 1.0 if pool_5h_rem is None else pool_5h_rem
         pool_wk_rem = 1.0 if pool_wk_rem is None else pool_wk_rem
+        if not gemini_has_5h:
+            pool_rem_frac = pool_wk_rem
+            pool_rt = pool_wk_rt
+            pool_rts = pool_wk_rts
+            pool_rem_5h_pct = None
+            pool_reset_5h_ts = None
+        else:
+            pool_rem_frac = min(pool_5h_rem, pool_wk_rem)
+            pool_rt = pool_wk_rt if (pool_wk_rem < pool_5h_rem) else pool_5h_rt
+            pool_rts = pool_wk_rts if (pool_wk_rem < pool_5h_rem) else pool_5h_rts
+            pool_rem_5h_pct = round(pool_5h_rem * 100, 1)
+            pool_reset_5h_ts = pool_5h_rts
         model_list.append({
             "id": "gemini-models",
             "displayName": "Gemini",
             "provider": "Google Gemini",
             "providerCode": "gemini",
             "sortOrder": 1,
-            "has5h": True,
+            "has5h": gemini_has_5h,
             "hasWeekly": True,
-            "remainingFraction": min(pool_5h_rem, pool_wk_rem),
-            "remainingPct": round(min(pool_5h_rem, pool_wk_rem) * 100, 1),
-            "resetTime": pool_wk_rt if (pool_wk_rem < pool_5h_rem) else pool_5h_rt,
-            "resetTs": pool_wk_rts if (pool_wk_rem < pool_5h_rem) else pool_5h_rts,
-            "remaining5hPct": round(pool_5h_rem * 100, 1),
-            "reset5hTs": pool_5h_rts,
+            "remainingFraction": pool_rem_frac,
+            "remainingPct": round(pool_rem_frac * 100, 1),
+            "resetTime": pool_rt,
+            "resetTs": pool_rts,
+            "remaining5hPct": pool_rem_5h_pct,
+            "reset5hTs": pool_reset_5h_ts,
             "remainingWkPct": round(pool_wk_rem * 100, 1),
             "resetWkTs": pool_wk_rts,
             "resetWkTime": pool_wk_rt,
             "recommended": True,
             "tagTitle": "New",
-            "tagDescription": g_group_info.get("description") or "Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Argon, Gemini 4 Hydrogen, Orchestrator (Neon), Orchestrator (Carbon), Orchestrator (Argon), Gemini 3.8 Flash",
+            "tagDescription": g_group_info.get("description") or "Models within this group: Gemini Neon, Gemini Carbon, Gemini Helium, Gemini Hydrogen, Orchestrator (Neon), Orchestrator (Carbon)",
             "supportsThinking": True,
         })
-        model_list.append(_build_claude_model(sort_order=2))
+        if include_claude:
+            model_list.append(_build_claude_model(sort_order=2))
     elif has_separate_argon:
         # 1. Gemini 4 Argon: 7D weekly limit only on Pro plans (has5h: False unless dedicated 5h bucket exists)
         # Dedicated quota group ("Gemini 4 Argon") with weekly limit bucket (gemini-argon-wtu-weekly)
@@ -1596,11 +1644,13 @@ def _fetch_official_quota_locked(
             "supportsThinking": True,
         })
         model_list.append(_build_flash_model(sort_order=2, recommended=False))
-        model_list.append(_build_claude_model(sort_order=3))
+        if include_claude:
+            model_list.append(_build_claude_model(sort_order=3))
     else:
         # Other accounts: Gemini 3.8 Flash, Claude Models
         model_list.append(_build_flash_model(sort_order=1, recommended=True))
-        model_list.append(_build_claude_model(sort_order=2))
+        if include_claude:
+            model_list.append(_build_claude_model(sort_order=2))
 
     res["models"] = model_list
 
@@ -1614,7 +1664,7 @@ def _fetch_official_quota_locked(
             g_wk_rep = next((m for m in gemini_models if m.get("id") == "gemini-3.8-flash"), gemini_models[0])
             res["groups"]["gemini"] = {
                 "displayName": "Gemini models",
-                "description": "Models within this group: Gemini 4 Neon, Gemini 4 Hydrogen, Orchestrator (Neon), Gemini 3.8 Flash",
+                "description": "Models within this group: Gemini Neon, Gemini Carbon, Gemini Helium, Gemini Hydrogen, Orchestrator (Neon), Orchestrator (Carbon)",
                 "buckets": {
                     "gemini-5h": {
                         "bucketId": "gemini-5h",
@@ -2058,8 +2108,16 @@ def get_profile_usage(profile: Dict[str, Any], current_ts: Optional[float] = Non
 
         code = "LOW_WEEKLY" if is_low_weekly else "READY"
         badge_class = "status-exhausted" if is_critical else ("status-warning" if is_warning else "status-ready")
-        label = f"● 可用 (周: {round(g_rem_wk)}% | 5H: {round(g_5h_rem)}%)"
-        reason = f"Gemini 周度剩余 {round(g_rem_wk)}%, 5小时剩余 {round(g_5h_rem)}%"
+        label = (
+            f"● 可用 (周: {round(g_rem_wk)}% | 5H: {round(g_5h_rem)}%)"
+            if g_5h
+            else f"● 可用 (周: {round(g_rem_wk)}%)"
+        )
+        reason = (
+            f"Gemini 周度剩余 {round(g_rem_wk)}%, 5小时剩余 {round(g_5h_rem)}%"
+            if g_5h
+            else f"Gemini 周度剩余 {round(g_rem_wk)}%"
+        )
         if is_critical:
             reason += " (配额告急 <=10%)"
         elif is_low_weekly:
@@ -5403,8 +5461,10 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
         }}
         else if (usability.code === 'READY' || usability.code === 'LOW_WEEKLY') {{
           const wkLabel = t('labelWeekly') || '周';
-          if (pctWkInt < 100 || pct5hInt < 100) {{
-            statusLabel = `${{t('statusReady')}} (${{wkLabel}}: ${{pctWkInt}}% | 5H: ${{pct5hInt}}%)`;
+          if (pctWkInt < 100 || (g5h && pct5hInt < 100)) {{
+            statusLabel = g5h
+              ? `${{t('statusReady')}} (${{wkLabel}}: ${{pctWkInt}}% | 5H: ${{pct5hInt}}%)`
+              : `${{t('statusReady')}} (${{wkLabel}}: ${{pctWkInt}}%)`;
           }} else {{
             statusLabel = t('statusReady100');
           }}
@@ -5611,11 +5671,14 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
             gDescLower.includes('carbon')
             || gDescLower.includes('argon')
             || gDescLower.includes('neon')
+            || gDescLower.includes('helium')
             || gDescLower.includes('hydrogen')
             || subObjFallback.tier === 'ULTRA'
             || isNonJioPro
             || isSharedClaude55
           );
+          const hasGemini5h = !gGroup || !!g5h;
+          const includeClaudeFallback = !!cGroup || (!gGroup && subObjFallback.tier !== 'FREE');
           const defWkTs = (cWk && cWk.resetTs) ? cWk.resetTs : ((gWk && gWk.resetTs) ? gWk.resetTs : 0);
           if (hasArgonGroup) {{
             const aBuckets = aGroup.buckets || {{}};
@@ -5644,16 +5707,18 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
                 provider: 'Google Gemini',
                 providerCode: 'gemini',
                 sortOrder: 2,
-                has5h: true,
+                has5h: hasGemini5h,
                 hasWeekly: true,
                 remainingWkPct: (gWk ? pctWkInt : 100),
                 resetWkTs: defWkTs,
-                remaining5hPct: (g5h ? pct5hInt : 100),
-                reset5hTs: (g5h ? g5h.resetTs : 0),
-                tagDescription: (gGroup && gGroup.description) || 'Models within this group: Gemini 4 Neon, Gemini 4 Hydrogen, Orchestrator (Neon), Gemini 3.8 Flash',
+                remaining5hPct: hasGemini5h ? (g5h ? pct5hInt : 100) : null,
+                reset5hTs: hasGemini5h && g5h ? g5h.resetTs : null,
+                tagDescription: (gGroup && gGroup.description) || 'Models within this group: Gemini Neon, Gemini Carbon, Gemini Helium, Gemini Hydrogen, Orchestrator (Neon), Orchestrator (Carbon)',
                 supportsThinking: true
-              }},
-              {{
+              }}
+            ];
+            if (includeClaudeFallback) {{
+              modelsToRender.push({{
                 id: isSharedClaude55 ? 'claude-models-5-5' : 'claude-models-4-6',
                 displayName: isSharedClaude55 ? 'Claude Models (Opus 5.5 / Sonnet 5.5)' : 'Claude Models (Opus 4.6 / Sonnet 4.6)',
                 provider: 'Anthropic Claude',
@@ -5667,8 +5732,8 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
                 reset5hTs: (c5h ? c5h.resetTs : 0),
                 tagTitle: isSharedClaude55 ? 'New' : null,
                 supportsThinking: true
-              }}
-            ];
+              }});
+            }}
           }} else if (isSharedGeminiPool) {{
             modelsToRender = [
               {{
@@ -5677,17 +5742,19 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
                 provider: 'Google Gemini',
                 providerCode: 'gemini',
                 sortOrder: 1,
-                has5h: true,
+                has5h: hasGemini5h,
                 hasWeekly: true,
                 remainingWkPct: (gWk ? pctWkInt : 100),
                 resetWkTs: defWkTs,
-                remaining5hPct: (g5h ? pct5hInt : 100),
-                reset5hTs: (g5h ? g5h.resetTs : 0),
+                remaining5hPct: hasGemini5h ? (g5h ? pct5hInt : 100) : null,
+                reset5hTs: hasGemini5h && g5h ? g5h.resetTs : null,
                 tagTitle: 'New',
-                tagDescription: (gGroup && gGroup.description) || 'Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Argon, Gemini 4 Hydrogen, Orchestrator (Neon), Orchestrator (Carbon), Orchestrator (Argon), Gemini 3.8 Flash',
+                tagDescription: (gGroup && gGroup.description) || 'Models within this group: Gemini Neon, Gemini Carbon, Gemini Helium, Gemini Hydrogen, Orchestrator (Neon), Orchestrator (Carbon)',
                 supportsThinking: true
-              }},
-              {{
+              }}
+            ];
+            if (includeClaudeFallback) {{
+              modelsToRender.push({{
                 id: isSharedClaude55 ? 'claude-models-5-5' : 'claude-models-4-6',
                 displayName: isSharedClaude55 ? 'Claude Models (Opus 5.5 / Sonnet 5.5)' : 'Claude Models (Opus 4.6 / Sonnet 4.6)',
                 provider: 'Anthropic Claude',
@@ -5701,8 +5768,8 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
                 reset5hTs: (c5h ? c5h.resetTs : 0),
                 tagTitle: isSharedClaude55 ? 'New' : null,
                 supportsThinking: true
-              }}
-            ];
+              }});
+            }}
           }} else {{
             modelsToRender = [
               {{
@@ -5711,15 +5778,17 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
                 provider: 'Google Gemini',
                 providerCode: 'gemini',
                 sortOrder: 1,
-                has5h: true,
+                has5h: hasGemini5h,
                 hasWeekly: true,
                 remainingWkPct: (gWk ? pctWkInt : 100),
                 resetWkTs: defWkTs,
-                remaining5hPct: (g5h ? pct5hInt : 100),
-                reset5hTs: (g5h ? g5h.resetTs : 0),
+                remaining5hPct: hasGemini5h ? (g5h ? pct5hInt : 100) : null,
+                reset5hTs: hasGemini5h && g5h ? g5h.resetTs : null,
                 supportsThinking: true
-              }},
-              {{
+              }}
+            ];
+            if (includeClaudeFallback) {{
+              modelsToRender.push({{
                 id: 'claude-models-4-6',
                 displayName: 'Claude Models (Opus 4.6 / Sonnet 4.6)',
                 provider: 'Anthropic Claude',
@@ -5732,8 +5801,8 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
                 remaining5hPct: (c5h ? pctClaude5hInt : 0),
                 reset5hTs: (c5h ? c5h.resetTs : 0),
                 supportsThinking: true
-              }}
-            ];
+              }});
+            }}
           }}
         }}
 
@@ -6284,6 +6353,7 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
         'Gemini 4 Neon': '#2dd4bf',
         'Gemini 4 Carbon': '#22d3ee',
         'Gemini 4 Argon': '#38bdf8',
+        'Gemini Helium': '#f472b6',
         'Gemini 4 Hydrogen': '#818cf8',
         'Gemini 3.8 Flash': '#10b981',
         'Claude Models': '#c084fc',
@@ -6300,7 +6370,7 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
           }});
         }}
       }});
-      const canonicalOrder = ['Gemini 4 Neon', 'Gemini 4 Carbon', 'Gemini 4 Argon', 'Gemini 4 Hydrogen', 'Gemini 3.8 Flash', 'Claude Models', 'Gemini Pro', 'GPT Models', 'Other'];
+      const canonicalOrder = ['Gemini 4 Neon', 'Gemini 4 Carbon', 'Gemini 4 Argon', 'Gemini Helium', 'Gemini 4 Hydrogen', 'Gemini 3.8 Flash', 'Claude Models', 'Gemini Pro', 'GPT Models', 'Other'];
       let activeModels = canonicalOrder.filter(m => activeModelsSet.has(m));
       activeModelsSet.forEach(m => {{
         if (!activeModels.includes(m)) activeModels.push(m);
@@ -6780,6 +6850,7 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
             'Gemini 4 Neon': '#2dd4bf',
             'Gemini 4 Carbon': '#22d3ee',
             'Gemini 4 Argon': '#38bdf8',
+            'Gemini Helium': '#f472b6',
             'Gemini 4 Hydrogen': '#818cf8',
             'Gemini 3.8 Flash': '#10b981',
             'Claude Models': '#c084fc',

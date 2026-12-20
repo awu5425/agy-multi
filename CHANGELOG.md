@@ -5,9 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.7.0] - 2026-12-20
 
 ### Added
+- **Gemini Helium 模型支持与趋势图配色/排序**:
+  - [usage.py](agy_multi/usage.py)：`normalize_model_family()` 新增 `helium -> "Gemini Helium"` 映射，兼容 CLI ID 与短显示名（如 `Gemini Helium (High)`）。
+  - 趋势图 `MODEL_COLORS` / `canonicalOrder` 与 Tooltip `mColors` 同步新增 `'Gemini Helium': '#f472b6'`（排在 `'Gemini 4 Hydrogen'` 之前）。
 - **账号移除命令 (`agy-multi remove / rm / del`)**:
   - 新增 `ProfileManager.remove_profile()` 与 `agy-multi remove <id|name>... [--delete-data]`，支持从注册表安全移除账号并自动清理/重建 `~/.local/bin/agy-*` 快捷命令；若账号存在运行中进程则拒绝移除，且默认保留本地 profile 目录以防误删历史会话（需显式 `--delete-data` 才清理目录）。
 
@@ -19,6 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - 修复 `tests/test_windows.py::test_set_terminal_pane_title` 未隔离 `HC_TERMINAL_ID` / `HERDR_*` 等环境变量导致本地跑测污染当前窗格标题的问题。
 
 ### Fixed
+- **修复 Free 套餐仅周额场景伪造 Claude 与 5H 配额栏**:
+  - [usage.py](agy_multi/usage.py)：当 CLI `/usage` 返回权威 Gemini 分组时跳过冗余 `fetchAvailableModels`（将 `cli_has_gemini_and_3p` 放宽为 `cli_has_gemini`）；新增 `include_claude` 与 `gemini_has_5h` 判断，不再为缺少 3P 分组的 Free 账号合成虚假 `claude_gpt` 分组与 Claude 模型行，仅含 `gemini-weekly` 时设置 `has5h=False` 并在 `get_profile_usage()` 与看板状态文案中省略 `5H:`。
+  - 同步更新默认分组描述（`Gemini Neon, Gemini Carbon, Gemini Helium, Gemini Hydrogen, Orchestrator (Neon), Orchestrator (Carbon)`）、前端回退逻辑（`helium`、`hasGemini5h`、`includeClaudeFallback`）及回退查询键（`gemini-helium*` / `gemini-4-carbon-high`）。
+  - [tests/test_usage.py](tests/test_usage.py)：扩展 `test_normalize_model_family()`，并新增 `test_free_tier_helium_weekly_only_no_fake_claude_or_5h()` 与 `test_pro_tier_2026_12_helium_shared_pool()`。
 - **关闭自动接管 (`auto_relay=False`) 时彻底停止后台配额轮询，避免冷启 `agy -p /usage` 诱发 Google `VALIDATION_REQUIRED` 风控**:
   - [runner.py](agy_multi/runner.py)：当 `self.auto_relay` 为 `False` 时，`_run_loop()` 跳过启动前配额探测，`_watchdog_loop()` 跳过定时 `get_profile_usage()` 轮询（避免每 3 分钟冷启动并发 `agy -p /usage` 进程刷 `loadCodeAssist`），仅保留本地 `/proc/<pid>/fd` 会话追踪、窗格标题更新与看板手动接力信号响应；并清理 `_watchdog_loop()` 中已被前置 `continue` 屏蔽的不可达死分支。
   - [cli.py](agy_multi/cli.py)、[usage.py](agy_multi/usage.py)：对齐 `--no-auto-relay` 帮助说明、CLI 状态输出与看板设置弹窗文案（明确关闭后停止后台配额轮询、保留本地追踪与手动接力）。
