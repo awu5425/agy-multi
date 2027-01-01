@@ -7,6 +7,7 @@ import os
 import json
 import logging
 import secrets
+import threading
 import urllib.parse
 import ipaddress
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -24,6 +25,7 @@ _API_ENDPOINTS_HINT = [
     "POST /api/relay",
     "POST /api/account-visibility",
     "POST /api/peers/sync",
+    "POST /api/peers/push",
     "POST /api/config",
 ]
 
@@ -49,6 +51,8 @@ try:
         get_all_usage,
         get_profile_usage,
         collect_host_usage_export,
+        ingest_remote_peer_push,
+        pull_remote_peer,
         render_html_dashboard,
         profile_on_dashboard,
     )
@@ -61,6 +65,8 @@ except (ImportError, ValueError):
         get_all_usage,
         get_profile_usage,
         collect_host_usage_export,
+        ingest_remote_peer_push,
+        pull_remote_peer,
         render_html_dashboard,
         profile_on_dashboard,
     )
@@ -654,6 +660,25 @@ class UsageDashboardHandler(BaseHTTPRequestHandler):
                     no_cache=True,
                 )
 
+        elif clean_path == "/api/peers/push":
+            try:
+                body = self._read_json_body()
+                view = ingest_remote_peer_push(
+                    self.manager,
+                    body.get("peer_id"),
+                    body.get("payload"),
+                    label=body.get("label"),
+                )
+                self._send_json(200, {"success": True, "peer": view}, no_cache=True)
+            except Exception as e:
+                if not isinstance(e, ValueError):
+                    logger.exception("POST /api/peers/push failed: %s", e)
+                self._send_json(
+                    400,
+                    {"success": False, "error": str(e) if isinstance(e, ValueError) else "Failed to ingest pushed peer usage"},
+                    no_cache=True,
+                )
+
         elif clean_path == "/api/config":
             try:
                 payload = self._read_json_body()
@@ -679,6 +704,45 @@ class UsageDashboardHandler(BaseHTTPRequestHandler):
             )
         else:
             self.send_error(404, "Not Found")
+
+
+def _start_peer_sync_thread(mgr: ProfileManager, stop_event: threading.Event) -> Optional[threading.Thread]:
+    """Start a gentle background pull loop for enabled HTTP(S) peers."""
+    raw_interval = os.environ.get("AGY_MULTI_PEER_SYNC_INTERVAL", "600").strip()
+    try:
+        interval_sec = int(raw_interval)
+    except (ValueError, TypeError):
+        interval_sec = 600
+    if interval_sec <= 0:
+        return None
+
+    def _loop() -> None:
+        if stop_event.wait(15):
+            return
+        while not stop_event.is_set():
+            try:
+                peers = [
+                    p
+                    for p in mgr.list_remote_peers(include_tokens=True)
+                    if p.get("enabled", True) and str(p.get("url") or "").startswith(("http://", "https://"))
+                ]
+                if peers:
+                    cache_dir = mgr.get_remote_cache_dir()
+                    for peer in peers:
+                        if stop_event.is_set():
+                            break
+                        try:
+                            pull_remote_peer(peer, cache_dir, force=False)
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+            if stop_event.wait(interval_sec):
+                break
+
+    t = threading.Thread(target=_loop, name="agy-peer-sync", daemon=True)
+    t.start()
+    return t
 
 
 def start_server(
@@ -739,11 +803,15 @@ def start_server(
     UsageDashboardHandler.auth_token = env_token
 
     server = ThreadingHTTPServer((host, port), UsageDashboardHandler)
+    stop_event = threading.Event()
+    _start_peer_sync_thread(mgr, stop_event)
     print(f"Usage Dashboard server listening on http://{host}:{port}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         server.server_close()
+    finally:
+        stop_event.set()
 
 
 run_server = start_server

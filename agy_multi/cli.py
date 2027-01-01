@@ -1452,7 +1452,7 @@ def cmd_serve(manager: ProfileManager, args: argparse.Namespace) -> int:
 
 def cmd_peer(manager: ProfileManager, args: argparse.Namespace) -> int:
     """Manage remote peers for cross-host usage aggregation (active pull + disk cache)."""
-    from .usage import collect_host_usage_export, pull_remote_peer, _load_peer_cache
+    from .usage import collect_host_usage_export, pull_remote_peer, push_usage_to_hub, _load_peer_cache
 
     action = getattr(args, "peer_action", None) or "list"
 
@@ -1473,10 +1473,11 @@ def cmd_peer(manager: ProfileManager, args: argparse.Namespace) -> int:
                 p["url"],
                 "yes" if p.get("has_token") else "no",
                 "enabled" if p.get("enabled", True) else "disabled",
+                p.get("default_account") or "-",
                 last_sync,
             ])
         print(f"\n{BOLD}Configured Remote Peers ({len(peers)}):{RESET}")
-        print(format_table(rows, ["ID", "Label", "URL", "Token", "State", "Last Cached Sync"]))
+        print(format_table(rows, ["ID", "Label", "URL", "Token", "State", "Account", "Last Cached Sync"]))
         return 0
 
     if action == "add":
@@ -1487,6 +1488,7 @@ def cmd_peer(manager: ProfileManager, args: argparse.Namespace) -> int:
                 label=getattr(args, "label", None),
                 token=getattr(args, "token", None),
                 timeout=getattr(args, "timeout", 3.0),
+                default_account=getattr(args, "account", None),
             )
         except ValueError as e:
             print(f"{RED}Error: {e}{RESET}")
@@ -1574,6 +1576,100 @@ def cmd_peer(manager: ProfileManager, args: argparse.Namespace) -> int:
             ])
         print(format_table(rows, ["Source ID", "Label", "Convos", "Today Tokens", "7D Tokens", "All-Time Tokens"]))
         print(f"  Total Today: {BOLD}{data['totals']['today']['total_tokens']:,}{RESET} | All-Time: {BOLD}{data['totals']['stats_all']['total_tokens']:,}{RESET}\n")
+        return 0
+
+    if action == "push":
+        import re as _re
+        import socket as _socket
+        import subprocess as _subprocess
+
+        saved_cfg = manager.load_push_target() or {}
+        hub_url = getattr(args, "hub_url", None) or saved_cfg.get("hub_url")
+        if not hub_url:
+            print(f"{RED}Error: Hub URL required (pass hub_url or save once with --save).{RESET}")
+            return 1
+
+        raw_peer_id = getattr(args, "peer_id", None) or saved_cfg.get("peer_id")
+        if not raw_peer_id:
+            try:
+                host_slug = _re.sub(r"[^A-Za-z0-9_-]+", "-", _socket.gethostname()).strip("-_").lower()
+            except Exception:
+                host_slug = "peer"
+            raw_peer_id = (host_slug[:40] or "peer")
+            if not raw_peer_id[0].isalnum():
+                raw_peer_id = "p-" + raw_peer_id[:38]
+
+        label = getattr(args, "label", None) or saved_cfg.get("label") or raw_peer_id
+        token = getattr(args, "token", None)
+        if token is None:
+            token = saved_cfg.get("token")
+        timeout = getattr(args, "timeout", None)
+        if timeout is None:
+            timeout = float(saved_cfg.get("timeout", 10.0))
+
+        schedule_min = getattr(args, "install_schedule", None)
+        if schedule_min is not None and not (5 <= int(schedule_min) <= 1440):
+            print(f"{RED}Error: --install-schedule must be between 5 and 1440 minutes.{RESET}")
+            return 1
+
+        if getattr(args, "save", False) or schedule_min is not None:
+            try:
+                manager.save_push_target(hub_url, raw_peer_id, label=label, token=token, timeout=timeout)
+            except ValueError as e:
+                print(f"{RED}Error: {e}{RESET}")
+                return 1
+
+        try:
+            resp = push_usage_to_hub(
+                manager,
+                hub_url,
+                raw_peer_id,
+                label=label,
+                token=token,
+                timeout=timeout,
+            )
+        except Exception as e:
+            print(f"{RED}Error pushing usage snapshot to {hub_url}: {e}{RESET}")
+            return 1
+
+        peer_info = resp.get("peer") or {}
+        p_totals = peer_info.get("totals") or {}
+        today_tot = int((p_totals.get("today") or {}).get("total_tokens", 0) or 0)
+        d7_tot = int((p_totals.get("stats_7d") or {}).get("total_tokens", 0) or 0)
+        print(f"{GREEN}✓ Pushed '{raw_peer_id}' to {hub_url} | Today: {today_tot:,} | 7D: {d7_tot:,}{RESET}")
+
+        if schedule_min is not None:
+            interval_min = int(schedule_min)
+            if sys.platform == "win32":
+                py_bin = Path(sys.executable)
+                pyw = py_bin.with_name("pythonw.exe")
+                runner_exe = str(pyw if pyw.is_file() else py_bin)
+                tr_cmd = (
+                    f'"{runner_exe}" -c '
+                    '"import sys; from agy_multi.cli import main; sys.argv=[\'agy-multi\',\'peer\',\'push\']; main()"'
+                )
+                proc = _subprocess.run(
+                    [
+                        "schtasks", "/Create", "/F", "/SC", "MINUTE",
+                        "/MO", str(interval_min),
+                        "/TN", "agy-multi-peer-push",
+                        "/TR", tr_cmd,
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                if proc.returncode == 0:
+                    print(f"{GREEN}✓ Installed Windows scheduled task 'agy-multi-peer-push' (every {interval_min} min, silent).{RESET}")
+                else:
+                    print(f"{RED}Error installing scheduled task: {proc.stderr or proc.stdout}{RESET}")
+                    return 1
+            else:
+                cron_line = (
+                    f"*/{interval_min} * * * * {sys.executable} -c "
+                    "\"import sys; from agy_multi.cli import main; sys.argv=['agy-multi','peer','push']; main()\" "
+                    ">/dev/null 2>&1"
+                )
+                print(f"{CYAN}Add this line to your crontab (crontab -e):{RESET}\n  {cron_line}")
         return 0
 
     print(f"{RED}Unknown peer action: {action}{RESET}")
@@ -1834,6 +1930,7 @@ def main():
     p_peer_add.add_argument("--token", default=None, help="Bearer token configured on the remote peer")
     p_peer_add.add_argument("--timeout", type=float, default=3.0, help="HTTP pull timeout in seconds (default: 3.0)")
     p_peer_add.add_argument("--no-sync", action="store_true", help="Save peer without running an immediate sync test")
+    p_peer_add.add_argument("--account", default=None, help="Default local profile name or email to attribute unlabelled Desktop/IDE/CLI usage from this peer")
 
     p_peer_rm = peer_sub.add_parser("remove", aliases=["rm", "del"], help="Remove a configured remote peer")
     p_peer_rm.add_argument("peer_id", help="Peer identifier to remove")
@@ -1844,6 +1941,15 @@ def main():
 
     p_peer_export = peer_sub.add_parser("export", help="Preview local Desktop / IDE / CLI usage export on this host")
     p_peer_export.add_argument("--json", action="store_true", help="Output raw export JSON")
+
+    p_peer_push = peer_sub.add_parser("push", help="Push local usage snapshot to a remote Hub dashboard (no inbound port needed)")
+    p_peer_push.add_argument("hub_url", nargs="?", default=None, help="Hub dashboard base URL (e.g. http://100.x.y.z:8989); omit to use saved push_target.json")
+    p_peer_push.add_argument("--peer-id", default=None, help="Peer identifier on Hub (default: saved or local hostname)")
+    p_peer_push.add_argument("--label", default=None, help="Display label on Hub dashboard")
+    p_peer_push.add_argument("--token", default=None, help="Hub API Bearer token (saved with 0600 permissions when --save is set)")
+    p_peer_push.add_argument("--timeout", type=float, default=None, help="HTTP push timeout in seconds (default: 10.0)")
+    p_peer_push.add_argument("--save", action="store_true", help="Save push target to ~/.gemini-profiles/push_target.json (0600)")
+    p_peer_push.add_argument("--install-schedule", nargs="?", const=15, type=int, default=None, help="Install a periodic push schedule in minutes (default: 15, range: 5-1440)")
 
     # Parse known args so trailing args can be forwarded to agy in `run` and `relay`
     if len(sys.argv) > 1 and sys.argv[1] == "run":

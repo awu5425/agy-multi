@@ -210,6 +210,8 @@ class ProfileManager:
         path = parsed.path.rstrip("/")
         if path.endswith("/api/usage/export"):
             path = path[: -len("/api/usage/export")]
+        elif path.endswith("/api/peers/push"):
+            path = path[: -len("/api/peers/push")]
         return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
 
     def get_remote_cache_dir(self) -> Path:
@@ -237,6 +239,7 @@ class ProfileManager:
                 "enabled": bool(entry.get("enabled", True)),
                 "timeout": float(entry.get("timeout", 3.0)),
                 "has_token": bool(entry.get("token")),
+                "default_account": str(entry.get("default_account") or ""),
             }
             if include_tokens:
                 item["token"] = entry.get("token") or ""
@@ -251,6 +254,7 @@ class ProfileManager:
         token: Optional[str] = None,
         enabled: bool = True,
         timeout: float = 3.0,
+        default_account: Optional[str] = None,
     ) -> Dict[str, Any]:
         pid = self.validate_peer_id(peer_id)
         norm_url = self.normalize_peer_url(url)
@@ -281,6 +285,12 @@ class ProfileManager:
             elif existing and existing.get("token"):
                 entry["token"] = existing["token"]
 
+            if default_account is not None:
+                if default_account.strip():
+                    entry["default_account"] = default_account.strip()
+            elif existing and existing.get("default_account"):
+                entry["default_account"] = existing["default_account"]
+
             if existing is not None:
                 raw_peers = [entry if (isinstance(p, dict) and p.get("id") == pid) else p for p in raw_peers]
             else:
@@ -295,6 +305,7 @@ class ProfileManager:
             "enabled": entry["enabled"],
             "timeout": entry["timeout"],
             "has_token": bool(entry.get("token")),
+            "default_account": entry.get("default_account", ""),
         }
 
     def remove_remote_peer(self, peer_id: str, purge_cache: bool = True) -> bool:
@@ -316,6 +327,112 @@ class ProfileManager:
             except OSError:
                 pass
         return True
+
+    def ensure_push_peer(
+        self,
+        peer_id: str,
+        label: Optional[str] = None,
+        default_account: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Register or preserve a remote peer entry receiving push snapshots."""
+        pid = self.validate_peer_id(peer_id)
+        with self._registry_lock():
+            registry = self._load_registry(strict=True)
+            raw_peers = registry.get("remote_peers", [])
+            if not isinstance(raw_peers, list):
+                raw_peers = []
+
+            existing = next((p for p in raw_peers if isinstance(p, dict) and p.get("id") == pid), None)
+            if existing is not None:
+                entry = dict(existing)
+                if not entry.get("label") and label:
+                    entry["label"] = label.strip()
+                if default_account is not None:
+                    if default_account.strip():
+                        entry["default_account"] = default_account.strip()
+                    else:
+                        entry.pop("default_account", None)
+                raw_peers = [entry if (isinstance(p, dict) and p.get("id") == pid) else p for p in raw_peers]
+            else:
+                entry = {
+                    "id": pid,
+                    "label": (label or pid).strip(),
+                    "url": f"push://{pid}",
+                    "enabled": True,
+                    "timeout": 3.0,
+                }
+                if default_account is not None and default_account.strip():
+                    entry["default_account"] = default_account.strip()
+                raw_peers.append(entry)
+
+            registry["remote_peers"] = raw_peers
+            self._save_registry(registry)
+
+        return {
+            "id": str(entry["id"]),
+            "label": str(entry.get("label") or entry["id"]),
+            "url": str(entry["url"]),
+            "enabled": bool(entry.get("enabled", True)),
+            "timeout": float(entry.get("timeout", 3.0)),
+            "has_token": bool(entry.get("token")),
+            "default_account": str(entry.get("default_account") or ""),
+        }
+
+    def save_push_target(
+        self,
+        hub_url: str,
+        peer_id: str,
+        label: Optional[str] = None,
+        token: Optional[str] = None,
+        timeout: float = 10.0,
+    ) -> Dict[str, Any]:
+        """Persist outbound push destination with 0600 permissions so schedules need no CLI secrets."""
+        pid = self.validate_peer_id(peer_id)
+        norm_url = self.normalize_peer_url(hub_url)
+        try:
+            timeout_val = float(timeout)
+        except (ValueError, TypeError):
+            raise ValueError(f"Invalid timeout: {timeout}")
+        if not (0.5 <= timeout_val <= 60.0):
+            raise ValueError(f"Push timeout must be between 0.5 and 60.0 seconds, got {timeout_val}")
+
+        existing = self.load_push_target() or {}
+        entry: Dict[str, Any] = {
+            "hub_url": norm_url,
+            "peer_id": pid,
+            "label": (label or existing.get("label") or pid).strip(),
+            "timeout": timeout_val,
+        }
+        if token is not None:
+            if token.strip():
+                entry["token"] = token.strip()
+        elif existing.get("token"):
+            entry["token"] = existing["token"]
+
+        target_file = self.base_dir / "push_target.json"
+        self.base_dir.mkdir(parents=True, exist_ok=True)
+        secure_write_json(target_file, entry, mode=0o600)
+        return {
+            "hub_url": entry["hub_url"],
+            "peer_id": entry["peer_id"],
+            "label": entry["label"],
+            "timeout": entry["timeout"],
+            "has_token": bool(entry.get("token")),
+        }
+
+    def load_push_target(self) -> Optional[Dict[str, Any]]:
+        """Load persisted outbound push target configuration, if present."""
+        target_file = self.base_dir / "push_target.json"
+        if not target_file.is_file():
+            return None
+        try:
+            with open(target_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict) and data.get("hub_url") and data.get("peer_id"):
+                return data
+        except Exception:
+            pass
+        return None
 
     def get_profile_dir(self, profile_name: str) -> Path:
         return self.base_dir / profile_name

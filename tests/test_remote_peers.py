@@ -419,3 +419,223 @@ def test_remote_peer_today_hourly_merge_and_stale_day_isolation(tmp_path):
     assert view_next_day["today_hourly"]["10:00"]["total_tokens"] == 0
     assert sum(b["total_tokens"] for b in view_next_day["today_hourly"].values()) == 0
 
+
+def test_remote_peer_merges_into_matching_account_7d_and_default_account(tmp_path, monkeypatch):
+    """Remote profile-* merges by email into matching account; unlabelled Desktop merges only with default_account."""
+    from agy_multi.usage import _build_peer_view
+
+    now_ts = int(time.time())
+    today_str = datetime.fromtimestamp(now_ts).strftime("%Y-%m-%d")
+    two_days_ago_ts = int((datetime.fromtimestamp(now_ts) - timedelta(days=2)).timestamp())
+    two_days_ago_str = datetime.fromtimestamp(two_days_ago_ts).strftime("%Y-%m-%d")
+
+    # Setup PC peer with unlabelled Desktop (6000 tokens 2d ago) + profile-martin (3000 tokens today)
+    pc_home = tmp_path / "pc_home"
+    pc_profiles = tmp_path / "pc_profiles"
+    _create_convo_db(
+        pc_home / ".gemini" / "antigravity" / "conversations" / "pc-desktop.db",
+        [(1, two_days_ago_ts, 4000, 1000, 1000, 200, 300)],  # 6,000 tokens
+        model_name="gemini-4-neon-high",
+    )
+    pc_mgr = ProfileManager(base_dir=pc_profiles, real_home=pc_home)
+    pc_mgr.add_profile(name="martin", email="martin@example.com", custom_id="1")
+    _create_convo_db(
+        pc_profiles / "martin" / ".gemini" / "antigravity-cli" / "conversations" / "pc-martin.db",
+        [(1, now_ts - 120, 2000, 500, 500, 100, 200)],  # 3,000 tokens
+        model_name="gemini-3.8-flash-high",
+    )
+    pc_srv, pc_url = _start_ephemeral_server(pc_mgr, auth_token="peer-tok-m")
+
+    # Setup Hub with local martin (1000 tokens today) + other user
+    hub_home = tmp_path / "hub_home"
+    hub_home.mkdir()
+    hub_profiles = tmp_path / "hub_profiles"
+    hub_mgr = ProfileManager(base_dir=hub_profiles, real_home=hub_home)
+    hub_mgr.add_profile(name="martin", email="martin@example.com", custom_id="1")
+    hub_mgr.add_profile(name="other", email="other@example.com", custom_id="2")
+    _create_convo_db(
+        hub_profiles / "martin" / ".gemini" / "antigravity-cli" / "conversations" / "hub-martin.db",
+        [(1, now_ts - 60, 600, 200, 200, 50, 100)],  # 1,000 tokens
+        model_name="gemini-3.8-flash-high",
+    )
+    monkeypatch.setattr("agy_multi.usage.fetch_official_quota", lambda *a, **kw: {"available": False, "reason": "mock"})
+
+    try:
+        # 1. Without default_account: profile-martin merges by email; unlabelled Desktop does NOT
+        hub_mgr.add_remote_peer("win-pc", pc_url, label="Windows PC", token="peer-tok-m", timeout=3.0)
+        res_no_default = get_all_usage(hub_mgr, include_remote=True, force_remote_sync=True)
+        m_no_default = next(a for a in res_no_default["accounts"] if a["name"] == "martin")
+        o_no_default = next(a for a in res_no_default["accounts"] if a["name"] == "other")
+
+        assert m_no_default["stats_5h"]["total_tokens"] == 4000
+        assert m_no_default["stats_7d"]["total_tokens"] == 4000
+        assert m_no_default["stats_all"]["total_tokens"] == 4000
+        assert m_no_default["daily_stats"][today_str]["total_tokens"] == 4000
+        assert m_no_default["daily_stats"][two_days_ago_str]["total_tokens"] == 0
+        assert o_no_default["stats_7d"]["total_tokens"] == 0
+        # Totals must NOT double-count (local 1000 + pc desktop 6000 + pc martin 3000 = 10000)
+        assert res_no_default["totals"]["stats_7d"]["total_tokens"] == 10000
+        assert res_no_default["totals"]["stats_5h"]["total_tokens"] == 4000
+
+        # 2. With default_account="martin": unlabelled Desktop also merges into martin without double-counting totals
+        saved = hub_mgr.add_remote_peer(
+            "win-pc", pc_url, label="Windows PC", timeout=3.0, default_account="martin"
+        )
+        assert saved["default_account"] == "martin"
+        assert hub_mgr.list_remote_peers()[0]["default_account"] == "martin"
+        res_with_default = get_all_usage(hub_mgr, include_remote=True, force_remote_sync=True)
+        m_with_default = next(a for a in res_with_default["accounts"] if a["name"] == "martin")
+        assert m_with_default["stats_5h"]["total_tokens"] == 4000
+        assert m_with_default["stats_7d"]["total_tokens"] == 10000
+        assert m_with_default["stats_all"]["total_tokens"] == 10000
+        assert m_with_default["daily_stats"][today_str]["total_tokens"] == 4000
+        assert m_with_default["daily_stats"][two_days_ago_str]["total_tokens"] == 6000
+        assert res_with_default["totals"]["stats_7d"]["total_tokens"] == 10000
+        assert res_with_default["totals"]["stats_all"]["total_tokens"] == 10000
+    finally:
+        pc_srv.shutdown()
+        pc_srv.server_close()
+
+    # 3. Legacy peer payload lacking per-source daily_stats falls back when single active 7D source exists
+    legacy_payload = {
+        "schema_version": 1,
+        "today_date": today_str,
+        "timestamp": float(now_ts),
+        "totals": {
+            "stats_5h": {"total_tokens": 0, "requests": 0},
+            "stats_7d": {"total_tokens": 5000, "requests": 2},
+            "stats_all": {"total_tokens": 5000, "requests": 2},
+        },
+        "totals_calendar": {
+            two_days_ago_str: {"total_tokens": 5000, "requests": 2},
+        },
+        "sources": [
+            {
+                "source_id": "antigravity-desktop",
+                "kind": "desktop",
+                "label": "Antigravity Desktop",
+                "email": None,
+                "conversation_count": 1,
+                "stats_5h": {"total_tokens": 0, "requests": 0},
+                "stats_7d": {"total_tokens": 5000, "requests": 2},
+                "stats_all": {"total_tokens": 5000, "requests": 2},
+                "today_stats": {"total_tokens": 0, "requests": 0},
+            },
+            {
+                "source_id": "profile-martin",
+                "kind": "profile",
+                "label": "Profile martin",
+                "email": "martin@example.com",
+                "conversation_count": 1,
+                "stats_5h": {"total_tokens": 0, "requests": 0},
+                "stats_7d": {"total_tokens": 0, "requests": 0},
+                "stats_all": {"total_tokens": 0, "requests": 0},
+                "today_stats": {"total_tokens": 0, "requests": 0},
+            },
+        ],
+    }
+    legacy_view = _build_peer_view(
+        {"id": "win-pc", "label": "Windows PC", "default_account": "martin"},
+        payload=legacy_payload,
+        current_ts=float(now_ts),
+        status="offline",
+        stale=True,
+        synced_at_ts=float(now_ts),
+    )
+    desk_src = next(s for s in legacy_view["sources"] if s["source_id"] == "antigravity-desktop")
+    assert desk_src["daily_stats"][two_days_ago_str]["total_tokens"] == 5000
+    assert desk_src["stats_7d"]["total_tokens"] == 5000
+    assert desk_src["calendar_stats"][two_days_ago_str]["total_tokens"] == 5000
+
+
+def test_peer_push_ingest_and_fresh_push_skips_pull(tmp_path, monkeypatch):
+    """Authenticated POST /api/peers/push persists mode=push cache, skips dead pull URL, and merges into default_account."""
+    import sys
+
+    now_ts = int(time.time())
+    two_days_ago_ts = int((datetime.fromtimestamp(now_ts) - timedelta(days=2)).timestamp())
+    two_days_ago_str = datetime.fromtimestamp(two_days_ago_ts).strftime("%Y-%m-%d")
+
+    hub_home = tmp_path / "hub_home"
+    hub_home.mkdir()
+    hub_profiles = tmp_path / "hub_profiles"
+    hub_mgr = ProfileManager(base_dir=hub_profiles, real_home=hub_home)
+    hub_mgr.add_profile(name="martin", email="martin@example.com", custom_id="1")
+    _create_convo_db(
+        hub_profiles / "martin" / ".gemini" / "antigravity-cli" / "conversations" / "hub-m.db",
+        [(1, now_ts - 60, 600, 200, 200, 50, 100)],  # 1,000 tokens
+        model_name="gemini-3.8-flash-high",
+    )
+    hub_mgr.add_remote_peer(
+        "win-pc", "http://127.0.0.1:1", label="Windows PC", timeout=1.0, default_account="martin"
+    )
+    hub_secret = "hub-secret-tok"
+    hub_srv, hub_url = _start_ephemeral_server(hub_mgr, auth_token=hub_secret)
+
+    pc_home = tmp_path / "pc_home"
+    _create_convo_db(
+        pc_home / ".gemini" / "antigravity" / "conversations" / "pc-desktop.db",
+        [(1, two_days_ago_ts, 4000, 1000, 1000, 200, 300)],  # 6,000 tokens
+        model_name="gemini-4-neon-high",
+    )
+    pc_mgr = ProfileManager(base_dir=tmp_path / "pc_profiles", real_home=pc_home)
+    monkeypatch.setattr("agy_multi.usage.fetch_official_quota", lambda *a, **kw: {"available": False, "reason": "mock"})
+
+    try:
+        # Unauthenticated push must be rejected with 401
+        unauth_req = urllib.request.Request(
+            f"{hub_url}/api/peers/push",
+            data=json.dumps({"peer_id": "win-pc", "payload": {"totals_calendar": {}}}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(unauth_req, timeout=2)
+        assert exc_info.value.code == 401
+
+        # Authenticated push via CLI saves push_target.json (0600) and succeeds
+        rc = cmd_peer(
+            pc_mgr,
+            argparse.Namespace(
+                peer_action="push",
+                hub_url=hub_url,
+                peer_id="win-pc",
+                label="Windows PC",
+                token=hub_secret,
+                timeout=5.0,
+                save=True,
+                install_schedule=None,
+            ),
+        )
+        assert rc == 0
+
+        push_cfg_file = pc_mgr.base_dir / "push_target.json"
+        assert push_cfg_file.is_file()
+        cache_file = hub_mgr.get_remote_cache_dir() / "win-pc.json"
+        assert cache_file.is_file()
+        if sys.platform != "win32":
+            assert (push_cfg_file.stat().st_mode & 0o777) == 0o600
+            assert (cache_file.stat().st_mode & 0o777) == 0o600
+
+        cache_env = json.loads(cache_file.read_text(encoding="utf-8"))
+        assert cache_env["mode"] == "push"
+
+        # Fresh push skips dead pull URL (127.0.0.1:1), stays online, and merges into martin without double-counting totals
+        combined = get_all_usage(hub_mgr, include_remote=True, force_remote_sync=True)
+        peer_view = combined["remote_peers"][0]
+        assert peer_view["id"] == "win-pc"
+        assert peer_view["status"] == "online"
+        assert peer_view["stale"] is False
+
+        martin = next(a for a in combined["accounts"] if a["name"] == "martin")
+        assert martin["stats_7d"]["total_tokens"] == 7000
+        assert martin["daily_stats"][two_days_ago_str]["total_tokens"] == 6000
+        assert combined["totals"]["stats_7d"]["total_tokens"] == 7000
+        assert combined["totals"]["stats_all"]["total_tokens"] == 7000
+
+        assert hub_secret not in json.dumps(combined)
+        html = render_html_dashboard(combined)
+        assert hub_secret not in html
+    finally:
+        hub_srv.shutdown()
+        hub_srv.server_close()

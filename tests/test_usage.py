@@ -2473,6 +2473,14 @@ def test_dashboard_liquid_glass_dual_theme_and_semi_arcs():
     ):
         assert token in html
 
+    assert "acc-status-row" not in html
+    assert ".acc-head .status-tag" in html
+    assert "statusLowQuota" in html
+    assert "--track-exhausted" in html
+    assert ".gauge-track-outer.is-exhausted" in html
+    assert 'data-prefix="7D "' in html
+    assert "--pool-gemini: light-dark(#2A6F8E, #5BB4E5);" in html
+
     # CSS motion hygiene
     style_match = re.search(r"<style>(.*?)</style>", html, re.DOTALL)
     assert style_match

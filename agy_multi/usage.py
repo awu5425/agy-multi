@@ -375,7 +375,8 @@ _CONVO_DB_CACHE_LOCK = threading.Lock()
 _CONVO_DB_CACHE: Dict[str, tuple[tuple[int, int, int, int], list]] = {}
 
 # In-memory TTL cache for remote peer pulls (avoids hammering peers on rapid dashboard polls)
-_REMOTE_PULL_TTL = 30.0  # seconds
+_REMOTE_PULL_TTL = 300.0  # seconds (5 min)
+_REMOTE_PUSH_ONLINE_TTL = 1200.0  # seconds (20 min; keeps 15-min scheduled pushes online)
 _REMOTE_PEER_MEM_LOCK = threading.Lock()
 _REMOTE_PEER_MEM_CACHE: Dict[str, tuple[float, Dict[str, Any]]] = {}
 
@@ -2292,6 +2293,12 @@ def collect_host_usage_export(
             "stats_7d": scanned["stats_7d"],
             "stats_all": scanned["stats_all"],
             "today_stats": scanned["today_stats"],
+            "daily_stats": scanned["daily_stats"],
+            "calendar_stats": {
+                d: s
+                for d, s in scanned["calendar_stats"].items()
+                if s.get("total_tokens") or s.get("requests")
+            },
         })
 
     today_str = datetime.fromtimestamp(current_ts).strftime("%Y-%m-%d")
@@ -2373,30 +2380,107 @@ def _build_peer_view(
         if age_sec <= 5 * 3600:
             _add_stats_bucket(stats_5h, raw_totals.get("stats_5h"))
 
+        seven_day_keys = [
+            (datetime.fromtimestamp(current_ts) - timedelta(days=6 - i)).strftime("%Y-%m-%d")
+            for i in range(7)
+        ]
         if not stale and payload.get("today_date") == today_str and isinstance(raw_totals.get("stats_7d"), dict):
             _add_stats_bucket(stats_7d, raw_totals.get("stats_7d"))
         else:
             # Recompute 7-day rolling totals from calendar days so stale snapshots never over-report
-            for i in range(7):
-                d_str = (datetime.fromtimestamp(current_ts) - timedelta(days=6 - i)).strftime("%Y-%m-%d")
+            for d_str in seven_day_keys:
                 if d_str in cal:
                     _add_stats_bucket(stats_7d, cal[d_str])
 
-        for src in payload.get("sources") or []:
-            if isinstance(src, dict):
-                sources_summary.append({
-                    "source_id": src.get("source_id", ""),
-                    "kind": src.get("kind", ""),
-                    "label": src.get("label", src.get("source_id", "")),
-                    "conversation_count": int(src.get("conversation_count", 0) or 0),
-                    "total_tokens": int((src.get("stats_all") or {}).get("total_tokens", 0) or 0),
-                    "today_tokens": int((src.get("today_stats") or {}).get("total_tokens", 0) or 0),
-                })
+        raw_sources = [s for s in (payload.get("sources") or []) if isinstance(s, dict)]
+        has_any_src_daily = any(
+            isinstance(s.get("daily_stats"), dict) or isinstance(s.get("calendar_stats"), dict)
+            for s in raw_sources
+        )
+        active_7d_sids = [
+            str(s.get("source_id", ""))
+            for s in raw_sources
+            if int((s.get("stats_7d") or {}).get("total_tokens", 0) or 0) > 0
+        ]
+        single_7d_fallback_sid = active_7d_sids[0] if (not has_any_src_daily and len(active_7d_sids) == 1) else None
+        active_all_sids = [
+            str(s.get("source_id", ""))
+            for s in raw_sources
+            if int((s.get("stats_all") or {}).get("total_tokens", 0) or 0) > 0
+        ]
+        single_all_fallback_sid = active_all_sids[0] if (not has_any_src_daily and len(active_all_sids) == 1) else None
+
+        for src in raw_sources:
+            sid = str(src.get("source_id", ""))
+            src_stats_5h = _empty_stats_bucket()
+            if age_sec <= 5 * 3600:
+                _add_stats_bucket(src_stats_5h, src.get("stats_5h"))
+            src_stats_all = _empty_stats_bucket()
+            _add_stats_bucket(src_stats_all, src.get("stats_all"))
+
+            src_daily_stats = {d: _empty_stats_bucket(date_str=d) for d in seven_day_keys}
+            raw_src_daily = src.get("daily_stats")
+            raw_src_cal = src.get("calendar_stats")
+            if isinstance(raw_src_daily, dict):
+                for d_str in seven_day_keys:
+                    if isinstance(raw_src_daily.get(d_str), dict):
+                        _add_stats_bucket(src_daily_stats[d_str], raw_src_daily[d_str])
+            elif isinstance(raw_src_cal, dict):
+                for d_str in seven_day_keys:
+                    if isinstance(raw_src_cal.get(d_str), dict):
+                        _add_stats_bucket(src_daily_stats[d_str], raw_src_cal[d_str])
+            elif sid and sid == single_7d_fallback_sid:
+                for d_str in seven_day_keys:
+                    if d_str in cal:
+                        _add_stats_bucket(src_daily_stats[d_str], cal[d_str])
+
+            src_calendar_stats: Dict[str, Dict[str, Any]] = {}
+            if isinstance(raw_src_cal, dict):
+                for d_str, d_stat in raw_src_cal.items():
+                    if d_str in cal and isinstance(d_stat, dict) and (d_stat.get("total_tokens") or d_stat.get("requests")):
+                        bucket = _empty_stats_bucket(date_str=d_str)
+                        _add_stats_bucket(bucket, d_stat)
+                        src_calendar_stats[d_str] = bucket
+            elif isinstance(raw_src_daily, dict):
+                for d_str, d_stat in src_daily_stats.items():
+                    if d_stat.get("total_tokens") or d_stat.get("requests"):
+                        bucket = _empty_stats_bucket(date_str=d_str)
+                        _add_stats_bucket(bucket, d_stat)
+                        src_calendar_stats[d_str] = bucket
+            elif sid and sid == single_all_fallback_sid:
+                for d_str, d_stat in cal.items():
+                    if d_stat.get("total_tokens") or d_stat.get("requests"):
+                        bucket = _empty_stats_bucket(date_str=d_str)
+                        _add_stats_bucket(bucket, d_stat)
+                        src_calendar_stats[d_str] = bucket
+
+            src_stats_7d = _empty_stats_bucket()
+            if not stale and payload.get("today_date") == today_str and isinstance(src.get("stats_7d"), dict):
+                _add_stats_bucket(src_stats_7d, src.get("stats_7d"))
+            else:
+                for d_str in seven_day_keys:
+                    _add_stats_bucket(src_stats_7d, src_daily_stats[d_str])
+
+            sources_summary.append({
+                "source_id": sid,
+                "kind": src.get("kind", ""),
+                "label": src.get("label", sid),
+                "email": src.get("email"),
+                "conversation_count": int(src.get("conversation_count", 0) or 0),
+                "total_tokens": int((src.get("stats_all") or {}).get("total_tokens", 0) or 0),
+                "today_tokens": int((src.get("today_stats") or {}).get("total_tokens", 0) or 0),
+                "stats_5h": src_stats_5h,
+                "stats_7d": src_stats_7d,
+                "stats_all": src_stats_all,
+                "daily_stats": src_daily_stats,
+                "calendar_stats": src_calendar_stats,
+            })
 
     today_stats = cal.get(today_str, _empty_stats_bucket(date_str=today_str))
     return {
         "id": peer["id"],
         "label": peer.get("label") or peer["id"],
+        "default_account": str(peer.get("default_account") or ""),
         "hostname": hostname,
         "platform": platform_name,
         "status": status,
@@ -2421,6 +2505,90 @@ def _build_peer_view(
     }
 
 
+def ingest_remote_peer_push(
+    manager,
+    peer_id: str,
+    payload: Dict[str, Any],
+    label: Optional[str] = None,
+    default_account: Optional[str] = None,
+    current_ts: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Validate and persist a usage export pushed by a remote peer."""
+    if current_ts is None:
+        current_ts = time.time()
+
+    pid = manager.validate_peer_id(peer_id)
+    if not isinstance(payload, dict) or not isinstance(payload.get("totals_calendar"), dict):
+        raise ValueError("Invalid usage export payload")
+
+    peer = manager.ensure_push_peer(pid, label=label, default_account=default_account)
+    cache_dir = (
+        manager.get_remote_cache_dir()
+        if hasattr(manager, "get_remote_cache_dir")
+        else Path(manager.base_dir) / "remote_usage_cache"
+    )
+    cache_file = cache_dir / f"{pid}.json"
+    envelope = {
+        "peer_id": pid,
+        "label": peer.get("label") or pid,
+        "mode": "push",
+        "synced_at": current_ts,
+        "synced_at_str": datetime.fromtimestamp(current_ts).strftime("%Y-%m-%d %H:%M:%S"),
+        "payload": payload,
+    }
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    secure_write_json(cache_file, envelope, mode=0o600)
+
+    view = _build_peer_view(
+        peer,
+        payload=payload,
+        current_ts=current_ts,
+        status="online",
+        stale=False,
+        synced_at_ts=current_ts,
+        error=None,
+    )
+    with _REMOTE_PEER_MEM_LOCK:
+        _REMOTE_PEER_MEM_CACHE[pid] = (current_ts, view)
+    return view
+
+
+def push_usage_to_hub(
+    manager,
+    hub_url: str,
+    peer_id: str,
+    label: Optional[str] = None,
+    token: Optional[str] = None,
+    timeout: float = 10.0,
+    current_ts: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Collect local usage export and push it to a remote Hub dashboard's /api/peers/push endpoint."""
+    exported = collect_host_usage_export(manager, current_ts=current_ts)
+    norm_url = manager.normalize_peer_url(hub_url) if hasattr(manager, "normalize_peer_url") else str(hub_url).rstrip("/")
+    push_url = norm_url.rstrip("/") + "/api/peers/push"
+    body_bytes = json.dumps({
+        "peer_id": peer_id,
+        "label": (label or peer_id),
+        "payload": exported,
+    }, ensure_ascii=False).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "User-Agent": "agy-multi-peer-push",
+    }
+    tok = str(token or "").strip()
+    if tok:
+        headers["Authorization"] = f"Bearer {tok}"
+
+    req = urllib.request.Request(push_url, data=body_bytes, headers=headers, method="POST")
+    with urllib.request.urlopen(req, timeout=float(timeout)) as resp:
+        raw = resp.read()
+    parsed = json.loads(raw.decode("utf-8"))
+    if not isinstance(parsed, dict):
+        raise ValueError("Invalid response from Hub")
+    return parsed
+
+
 def pull_remote_peer(
     peer: Dict[str, Any],
     cache_dir: Path,
@@ -2441,7 +2609,56 @@ def pull_remote_peer(
             if mem_entry is not None and (current_ts - mem_entry[0] < _REMOTE_PULL_TTL):
                 return mem_entry[1]
 
-    export_url = str(peer["url"]).rstrip("/") + "/api/usage/export"
+    cached = _load_peer_cache(cache_file)
+    cached_ts = float(cached.get("synced_at") or 0.0) if cached is not None else 0.0
+    peer_url = str(peer.get("url") or "")
+
+    if peer_url.startswith("push://"):
+        if cached is not None:
+            is_fresh = cached_ts > 0 and (current_ts - cached_ts) <= _REMOTE_PUSH_ONLINE_TTL
+            view = _build_peer_view(
+                peer,
+                payload=cached.get("payload"),
+                current_ts=current_ts,
+                status="online" if is_fresh else "offline",
+                stale=not is_fresh,
+                synced_at_ts=cached.get("synced_at"),
+                error=None if is_fresh else "Push snapshot stale",
+            )
+        else:
+            view = _build_peer_view(
+                peer,
+                payload=None,
+                current_ts=current_ts,
+                status="offline",
+                stale=True,
+                synced_at_ts=None,
+                error="Waiting for first push",
+            )
+        with _REMOTE_PEER_MEM_LOCK:
+            _REMOTE_PEER_MEM_CACHE[pid] = (current_ts, view)
+        return view
+
+    if (
+        cached is not None
+        and cached.get("mode") == "push"
+        and cached_ts > 0
+        and (current_ts - cached_ts) <= _REMOTE_PUSH_ONLINE_TTL
+    ):
+        view = _build_peer_view(
+            peer,
+            payload=cached.get("payload"),
+            current_ts=current_ts,
+            status="online",
+            stale=False,
+            synced_at_ts=cached.get("synced_at"),
+            error=None,
+        )
+        with _REMOTE_PEER_MEM_LOCK:
+            _REMOTE_PEER_MEM_CACHE[pid] = (current_ts, view)
+        return view
+
+    export_url = peer_url.rstrip("/") + "/api/usage/export"
     timeout = float(peer.get("timeout", 3.0))
     headers = {"Accept": "application/json", "User-Agent": "agy-multi-hub"}
     token = str(peer.get("token") or "").strip()
@@ -2488,7 +2705,6 @@ def pull_remote_peer(
             error=None,
         )
     else:
-        cached = _load_peer_cache(cache_file)
         if cached is not None:
             view = _build_peer_view(
                 peer,
@@ -2621,6 +2837,49 @@ def get_all_usage(
 
     totals["today"] = totals_calendar.get(today_str, _empty_stats_bucket(date_str=today_str))
 
+    # Merge remote peer source usage into matching local accounts (after totals are finalized)
+    if remote_peers_data and accounts_usage:
+        acc_by_email: Dict[str, Dict[str, Any]] = {}
+        acc_by_name: Dict[str, Dict[str, Any]] = {}
+        for acc in accounts_usage:
+            em = str(acc.get("email") or "").strip().lower()
+            nm = str(acc.get("name") or "").strip().lower()
+            if em:
+                acc_by_email[em] = acc
+            if nm:
+                acc_by_name[nm] = acc
+
+        for pv in remote_peers_data:
+            default_key = str(pv.get("default_account") or "").strip().lower()
+            for src in pv.get("sources") or []:
+                if not isinstance(src, dict):
+                    continue
+                target_acc = None
+                src_email = str(src.get("email") or "").strip().lower()
+                src_kind = str(src.get("kind") or "")
+                src_id = str(src.get("source_id") or "")
+                if src_email:
+                    target_acc = acc_by_email.get(src_email)
+                elif src_kind == "profile" and src_id.startswith("profile-"):
+                    target_acc = acc_by_name.get(src_id[8:].strip().lower())
+                elif default_key:
+                    target_acc = acc_by_name.get(default_key) or acc_by_email.get(default_key)
+                if target_acc is None:
+                    continue
+
+                for scope in ("stats_5h", "stats_7d", "stats_all"):
+                    _add_stats_bucket(target_acc[scope], src.get(scope))
+                target_daily = target_acc.get("daily_stats") or {}
+                for d_str, d_stat in (src.get("daily_stats") or {}).items():
+                    if d_str in target_daily:
+                        _add_stats_bucket(target_daily[d_str], d_stat)
+                target_cal = target_acc.get("calendar_stats") or {}
+                src_cal = src.get("calendar_stats") or src.get("daily_stats") or {}
+                for d_str, d_stat in src_cal.items():
+                    if d_str in target_cal:
+                        _add_stats_bucket(target_cal[d_str], d_stat)
+                target_acc["today_stats"] = target_cal.get(today_str, target_acc.get("today_stats"))
+
     return {
         "generated_at": datetime.fromtimestamp(current_ts).strftime("%Y-%m-%d %H:%M:%S"),
         "today_date": today_str,
@@ -2723,21 +2982,21 @@ _DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       --accent-soft: light-dark(rgba(184, 106, 31, 0.10), rgba(91, 180, 229, 0.14));
       --accent-border: light-dark(rgba(184, 106, 31, 0.28), rgba(91, 180, 229, 0.30));
 
-      --pool-gemini: light-dark(#B86A1F, #5BB4E5);
-      --pool-gemini-soft: light-dark(rgba(184, 106, 31, 0.36), rgba(91, 180, 229, 0.38));
+      --pool-gemini: light-dark(#2A6F8E, #5BB4E5);
+      --pool-gemini-soft: light-dark(rgba(42, 111, 142, 0.40), rgba(91, 180, 229, 0.38));
       --pool-other: light-dark(#6E52A8, #A48BE0);
-      --pool-other-soft: light-dark(rgba(110, 82, 168, 0.34), rgba(164, 139, 224, 0.38));
+      --pool-other-soft: light-dark(rgba(110, 82, 168, 0.36), rgba(164, 139, 224, 0.38));
 
       /* Semantic Statuses */
       --status-green: light-dark(#2E7D52, #34C789);
       --status-green-bg: light-dark(rgba(46, 125, 82, 0.10), rgba(52, 199, 137, 0.13));
       --status-green-border: light-dark(rgba(46, 125, 82, 0.26), rgba(52, 199, 137, 0.28));
 
-      --status-amber: light-dark(#B86E0E, #E5A445);
+      --status-amber: light-dark(#D97706, #F0A93B);
       --status-amber-bg: light-dark(rgba(184, 110, 14, 0.11), rgba(229, 164, 69, 0.14));
       --status-amber-border: light-dark(rgba(184, 110, 14, 0.28), rgba(229, 164, 69, 0.30));
 
-      --status-red: light-dark(#C43E3E, #E2646B);
+      --status-red: light-dark(#DC2626, #F05252);
       --status-red-bg: light-dark(rgba(196, 62, 62, 0.09), rgba(226, 100, 107, 0.14));
       --status-red-border: light-dark(rgba(196, 62, 62, 0.26), rgba(226, 100, 107, 0.30));
 
@@ -2755,18 +3014,19 @@ _DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       --tier-jio-border: light-dark(rgba(47, 110, 82, 0.25), rgba(84, 196, 182, 0.28));
 
       --track-bg: light-dark(rgba(45, 36, 24, 0.09), rgba(255, 255, 255, 0.10));
+      --track-exhausted: light-dark(rgba(220, 38, 38, 0.24), rgba(240, 82, 82, 0.28));
       --tick-color: light-dark(#1F1B16, #EEF1F6);
 
       --btn-primary-bg: light-dark(#241E18, #5BB4E5);
       --btn-primary-fg: light-dark(#FCF9F2, #07121A);
       --btn-primary-hover: light-dark(#382F26, #72C2EC);
 
-      /* Heatmap: Botanical Olive (Light) / Emerald Jade (Dark) */
-      --hm-0: light-dark(rgba(45, 36, 24, 0.06), rgba(255, 255, 255, 0.045));
-      --hm-1: light-dark(#DCE5CF, #16362A);
-      --hm-2: light-dark(#AAC597, #1F5B45);
-      --hm-3: light-dark(#679C60, #2A8865);
-      --hm-4: light-dark(#336F3B, #45B88B);
+      /* Heatmap: Muted Editorial Ochre (Light) / Frosted Sapphire (Dark) */
+      --hm-0: light-dark(rgba(45, 36, 24, 0.055), rgba(255, 255, 255, 0.045));
+      --hm-1: light-dark(rgba(184, 106, 31, 0.16), rgba(91, 180, 229, 0.14));
+      --hm-2: light-dark(rgba(184, 106, 31, 0.34), rgba(91, 180, 229, 0.30));
+      --hm-3: light-dark(rgba(168, 92, 24, 0.56), rgba(91, 180, 229, 0.52));
+      --hm-4: light-dark(rgba(134, 68, 16, 0.82), rgba(122, 198, 240, 0.78));
 
       /* Trend Chart Series: Zero-Cyan Warm (Light) / Jewel-Muted (Dark) */
       --series-total: light-dark(#B86A1F, #5BB4E5);
@@ -3114,9 +3374,12 @@ _DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     .tag-amber, .status-warning { color: var(--status-amber); background: var(--status-amber-bg); border-color: var(--status-amber-border); font-family: var(--font-sans); }
     .tag-red, .status-exhausted { color: var(--status-red); background: var(--status-red-bg); border-color: var(--status-red-border); font-family: var(--font-sans); }
 
-    .acc-status-row {
-      padding: 4px 11px 0;
-      display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+    .acc-head .status-tag {
+      display: inline-block;
+      line-height: 16px;
+      max-width: 44%;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
 
     /* Concentric Dual 210° Semi-Arcs */
@@ -3140,6 +3403,7 @@ _DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     .gauge-track-outer { fill: none; stroke: var(--track-bg); stroke-width: 5.2; stroke-linecap: round; }
     .arc-outer { fill: none; stroke-width: 5.2; stroke-linecap: round; transition: stroke-dashoffset 460ms var(--spring-fluid), stroke 220ms ease, opacity 160ms ease; }
     .gauge-track-inner { fill: none; stroke: var(--track-bg); stroke-width: 3.6; stroke-linecap: round; opacity: 0.85; }
+    .gauge-track-outer.is-exhausted, .gauge-track-inner.is-exhausted { stroke: var(--track-exhausted); }
     .arc-inner { fill: none; stroke-width: 3.6; stroke-linecap: round; transition: stroke-dashoffset 460ms var(--spring-fluid), stroke 220ms ease, opacity 160ms ease; }
     .arc-buffer-tick { stroke: var(--tick-color); stroke-width: 1.5; stroke-linecap: round; opacity: 0.72; }
 
@@ -3204,7 +3468,7 @@ _DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     .spark-bars-mini { display: flex; align-items: flex-end; gap: 2px; height: 14px; width: 38px; flex-shrink: 0; }
     .spark-mini-col { flex: 1; height: 100%; display: flex; align-items: flex-end; cursor: default; }
     .spark-mini-bar { width: 100%; min-height: 2px; border-radius: 1.5px 1.5px 0 0; background-color: light-dark(rgba(184, 106, 31, 0.28), rgba(91, 180, 229, 0.30)); transition: background-color 140ms ease; }
-    .spark-mini-col.today .spark-mini-bar { background-color: var(--pool-gemini); }
+    .spark-mini-col.today .spark-mini-bar { background-color: var(--accent); }
     .spark-total { font-family: var(--font-mono); font-size: 10px; color: var(--text-secondary); white-space: nowrap; }
 
     /* Glass Panels (Analytics & Table) */
@@ -3237,7 +3501,7 @@ _DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     .hm-cell.lvl-2 { background-color: var(--hm-2); }
     .hm-cell.lvl-3 { background-color: var(--hm-3); }
     .hm-cell.lvl-4 { background-color: var(--hm-4); }
-    .hm-cell.is-today { outline: 1.5px solid var(--accent); outline-offset: 1px; }
+    .hm-cell.is-today { outline: 1.5px solid var(--text-primary); outline-offset: 1px; }
 
     /* Persistent Morphing Spline Chart */
     .chart-box { min-height: 146px; width: 100%; position: relative; display: flex; align-items: center; }
@@ -4116,6 +4380,7 @@ _DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         statAllShort: "总",
         statusReady: "可用",
         statusReady100: "满额可用",
+        statusLowQuota: "低额度",
         statusExhausted: "周额耗尽",
         statusExhaustedGemini: "Gemini已耗尽",
         statusExhaustedBoth: "额度已耗尽",
@@ -4344,6 +4609,7 @@ _DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         statAllShort: "All",
         statusReady: "Ready",
         statusReady100: "Ready (100%)",
+        statusLowQuota: "Low Quota",
         statusExhausted: "Weekly Exhausted",
         statusExhaustedGemini: "Gemini Exhausted",
         statusExhaustedBoth: "Quota Exhausted",
@@ -4846,8 +5112,7 @@ _DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     function poolStrokeColor(pct, fallbackVar, buf, disabled = false) {
-      if (disabled || pct < 1) return 'var(--status-red)';
-      if (pct <= Math.max(10, buf)) return 'var(--status-red)';
+      if (disabled || pct < 1 || pct <= buf) return 'var(--status-red)';
       if (pct <= Math.max(20, buf + 8)) return 'var(--status-amber)';
       return fallbackVar;
     }
@@ -5100,6 +5365,7 @@ _DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
       const isAccountBlocked = isNotAuth || isRegion || isVerificationRequired || isTokenExpired || !oqAvailable;
 
       let outerPct = 0, innerPct = wkInt, outerDisabled = false, outerColor = baseColorVar, innerColor = softColorVar, showTick = false;
+      let outerTrackExhausted = false, innerTrackExhausted = false;
       let centerValHtml = '', centerSubHtml = '', footerCdHtml = '', tooltipRows = '';
 
       if (isAccountBlocked) {
@@ -5117,18 +5383,32 @@ _DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         showTick = true;
         outerDisabled = show5hAsDisabled;
         outerPct = show5hAsDisabled ? 0 : h5Int;
+        const outerExhausted = show5hAsDisabled || outerPct < 1;
+        const outerCritical = outerExhausted || outerPct <= buf;
+        const outerWarn = !outerCritical && outerPct <= Math.max(20, buf + 8);
+        const innerExhausted = isWkExhausted || wkInt < 1;
+        const innerCritical = innerExhausted || wkInt <= buf;
+        const innerWarn = !innerCritical && wkInt <= 20;
+        outerTrackExhausted = outerExhausted;
+        innerTrackExhausted = innerExhausted;
         outerColor = poolStrokeColor(outerPct, baseColorVar, buf, show5hAsDisabled);
-        innerColor = isWkExhausted ? 'var(--status-red)' : (wkInt <= 20 ? 'var(--status-amber)' : softColorVar);
-        const valClass = show5hAsDisabled || outerPct <= Math.max(10, buf) ? 'val-red' : (outerPct <= Math.max(20, buf + 8) ? 'val-amber' : '');
-        const subClass = isWkExhausted ? 'text-red' : (wkInt <= 20 ? 'text-amber' : '');
+        innerColor = innerCritical ? 'var(--status-red)' : (innerWarn ? 'var(--status-amber)' : softColorVar);
+        const valClass = outerCritical ? 'val-red' : (outerWarn ? 'val-amber' : '');
+        const subClass = innerCritical ? 'text-red' : (innerWarn ? 'text-amber' : '');
         centerValHtml = `<span class="${valClass}">${outerPct}<span class="gauge-unit">%</span></span>`;
         centerSubHtml = `<span class="${subClass}">7D ${wkInt}%</span>`;
 
         const status5hText = show5hAsDisabled ? t('disabledStatus') : `${outerPct}%`;
-        if (show5hAsDisabled) {
+        if (isWkExhausted && wkResetTs) {
+          footerCdHtml = `<strong class="pool-cd text-red countdown-time" data-prefix="7D " data-reset-ts="${wkResetTs}">...</strong>`;
+        } else if (show5hAsDisabled) {
           footerCdHtml = `<span class="pool-cd text-red">${t('disabledStatus')}</span>`;
         } else if (h5ResetTs && outerPct < 100) {
-          footerCdHtml = `<strong class="pool-cd countdown-time" data-reset-ts="${h5ResetTs}">...</strong>`;
+          const cdTone = outerCritical ? 'text-red' : (outerWarn ? 'text-amber' : '');
+          footerCdHtml = `<strong class="pool-cd ${cdTone} countdown-time" data-reset-ts="${h5ResetTs}">...</strong>`;
+        } else if (wkResetTs && wkInt < 100) {
+          const cdTone = innerCritical ? 'text-red' : (innerWarn ? 'text-amber' : '');
+          footerCdHtml = `<strong class="pool-cd ${cdTone} countdown-time" data-prefix="7D " data-reset-ts="${wkResetTs}">...</strong>`;
         } else {
           footerCdHtml = `<span class="pool-cd">${t('ready100Short')}</span>`;
         }
@@ -5140,12 +5420,17 @@ _DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         `;
       } else {
         outerPct = wkInt; innerPct = 0;
-        outerColor = poolStrokeColor(wkInt, baseColorVar, buf, isWkExhausted);
-        const valClass = isWkExhausted || wkInt <= 10 ? 'val-red' : (wkInt <= 20 ? 'val-amber' : '');
+        const outerExhausted = isWkExhausted || wkInt < 1;
+        const outerCritical = outerExhausted || wkInt <= buf;
+        const outerWarn = !outerCritical && wkInt <= 20;
+        outerTrackExhausted = outerExhausted;
+        outerColor = outerCritical ? 'var(--status-red)' : (outerWarn ? 'var(--status-amber)' : baseColorVar);
+        const valClass = outerCritical ? 'val-red' : (outerWarn ? 'val-amber' : '');
+        const cdTone = outerCritical ? 'text-red' : (outerWarn ? 'text-amber' : '');
         centerValHtml = `<span class="${valClass}">${wkInt}<span class="gauge-unit">%</span></span>`;
         centerSubHtml = `<span>${t('only7d')}</span>`;
         footerCdHtml = (wkResetTs && wkInt < 100)
-          ? `<strong class="pool-cd countdown-time" data-reset-ts="${wkResetTs}">...</strong>`
+          ? `<strong class="pool-cd ${cdTone} countdown-time" data-prefix="7D " data-reset-ts="${wkResetTs}">...</strong>`
           : `<span class="pool-cd">${t('ready100Short')}</span>`;
         tooltipRows = `
           <div class="tt-row"><span>${t('rem7d')}</span><strong>${wkInt}%</strong></div>
@@ -5165,10 +5450,10 @@ _DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
              onmousemove="moveHeatmapTooltip(event)" onmouseleave="hideHeatmapTooltip()">
           <div class="gauge-visual">
             <svg viewBox="0 0 100 62" class="gauge-svg" aria-hidden="true">
-              <path class="gauge-track-outer" d="${OUTER_ARC_PATH}" />
+              <path class="gauge-track-outer${outerTrackExhausted ? ' is-exhausted' : ''}" d="${OUTER_ARC_PATH}" />
               <path class="arc-outer" d="${OUTER_ARC_PATH}"
                     style="stroke:${outerColor};stroke-dasharray:${OUTER_ARC_LEN.toFixed(2)};stroke-dashoffset:${outerOffset.toFixed(2)};opacity:${outerDraw <= 0 ? 0 : 1};" />
-              <path class="gauge-track-inner" d="${INNER_ARC_PATH}" />
+              <path class="gauge-track-inner${innerTrackExhausted ? ' is-exhausted' : ''}" d="${INNER_ARC_PATH}" />
               <path class="arc-inner" d="${INNER_ARC_PATH}"
                     style="stroke:${innerColor};stroke-dasharray:${INNER_ARC_LEN.toFixed(2)};stroke-dashoffset:${innerOffset.toFixed(2)};opacity:${innerDraw <= 0 ? 0 : 1};" />
               ${showTick ? `<line class="arc-buffer-tick" x1="${tick.x1}" y1="${tick.y1}" x2="${tick.x2}" y2="${tick.y2}" />` : ''}
@@ -5316,6 +5601,7 @@ _DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 
           let statusLabel = usability.label || t('statusReady');
           let badgeClass = 'status-ready';
+          let statusTitle = usability.reason || '';
           if (usability.code === 'NOT_AUTH') { statusLabel = t('statusNotAuth'); badgeClass = 'status-exhausted'; }
           else if (usability.code === 'REGION_PENDING') { statusLabel = t('statusRegion'); badgeClass = 'status-warning'; }
           else if (isVerificationRequired) { statusLabel = t('statusVerification'); badgeClass = 'status-warning'; }
@@ -5325,18 +5611,22 @@ _DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
             badgeClass = 'status-exhausted';
           } else if (usability.code === 'CLAUDE_EXHAUSTED') { statusLabel = t('statusClaudeEx'); badgeClass = 'status-warning'; }
           else if (usability.code === 'COOLDOWN_5H') {
-            statusLabel = show5hAsDisabled ? t('disabledStatus') : `${t('statusCooldown')} (${pct5hInt}%)`;
+            statusLabel = show5hAsDisabled ? t('disabledStatus') : t('statusCooldown');
+            if (!show5hAsDisabled && !statusTitle) statusTitle = `${t('statusCooldown')} (${pct5hInt}%)`;
             badgeClass = 'status-warning';
           } else if (isTokenExpiringSoon) {
             statusLabel = `${t('statusExpiringSoon')} (${tokenExpInfo.days_remaining}d)`;
             badgeClass = 'status-warning';
           } else if (pctWkInt <= 10 || (hasGemini5h && pct5hInt <= 10)) {
-            statusLabel = hasGemini5h ? `${t('statusReady')} (7D:${pctWkInt}% 5H:${pct5hInt}%)` : `${t('statusReady')} (7D:${pctWkInt}%)`;
+            statusLabel = t('statusLowQuota');
+            statusTitle = hasGemini5h ? `${t('statusReady')} (7D:${pctWkInt}% 5H:${pct5hInt}%)` : `${t('statusReady')} (7D:${pctWkInt}%)`;
             badgeClass = 'status-exhausted';
           } else if (usability.code === 'LOW_WEEKLY' || pctWkInt <= 25 || (hasGemini5h && pct5hInt <= 25)) {
-            statusLabel = hasGemini5h ? `${t('statusReady')} (7D:${pctWkInt}% 5H:${pct5hInt}%)` : `${t('statusReady')} (7D:${pctWkInt}%)`;
+            statusLabel = t('statusLowQuota');
+            statusTitle = hasGemini5h ? `${t('statusReady')} (7D:${pctWkInt}% 5H:${pct5hInt}%)` : `${t('statusReady')} (7D:${pctWkInt}%)`;
             badgeClass = 'status-warning';
           }
+          if (!statusTitle) statusTitle = statusLabel;
 
           const stateFlags = { isNotAuth, isRegion, isVerificationRequired, isTokenExpired, oqAvailable: !!oq.available };
           const geminiPoolCfg = {
@@ -5423,8 +5713,8 @@ _DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
                   <div class="acc-email" title="${escAttr(emailTip)}">${escAttr(dispEmail)}</div>
                 </div>
               </div>
+              ${isAnomalyState ? `<span class="status-tag ${badgeClass}" title="${escAttr(statusTitle)}">${escAttr(statusLabel)}</span>` : ''}
             </div>
-            ${isAnomalyState ? `<div class="acc-status-row"><span class="status-tag ${badgeClass}" title="${escAttr(usability.reason || '')}">${escAttr(statusLabel)}</span></div>` : ''}
             <div class="dual-gauges">${geminiHtml}${otherHtml}</div>
             <div class="acc-stats-strip">
               <span>5H <strong>${formatCompact(acc5h.total_tokens || 0)}</strong>/${acc5h.requests || 0}</span>
@@ -6102,13 +6392,14 @@ _DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
           el.title = t('noPending');
           return;
         }
+        const prefix = el.getAttribute('data-prefix') || '';
         const diff = resetTs - now;
         el.title = `${t('exactReleaseTime')}${formatExactTime(resetTs)}${t('localTimeSuffix')}`;
         if (diff <= 0) {
           el.innerText = t('releasedExact');
           el.style.color = 'var(--status-green)';
         } else {
-          el.innerText = formatCountdown(diff);
+          el.innerText = prefix + formatCountdown(diff);
         }
       });
     }
