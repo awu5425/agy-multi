@@ -7,9 +7,12 @@ GitHub：`https://github.com/awu5425/agy-multi.git`（ops 单向同步副本）
 同步范围与状态：Hub 已存在 `main`、`hub-private-auth` 及截至 `v1.6.2` 的版本标签；GitHub 同步本轮未核验，由 ops 确认，不能从 Hub push 成功推断。
 项目文件区：交付物按 ops 指定的项目投递区存放。应用凭据由 ops 授权；secrets 目录、授权名单和实际分发状态本轮未核验。
 共用规则：Hub `_collab.git`《项目接力约定》v1.7（已核对规则仓 commit `4a2e50f`；之后有新指令先核对最新规则）。
-当前负责人 / 状态 / 更新时间：`Antigravity` · 发布 `v1.7.0`（支持 `Gemini Helium`、修复 Free 仅周额无虚假 Claude/5H、汇总 `v1.6.2` 以来全部接力/防风控/移除账号能力） · 2026-12-20 23:32 CST (UTC+8)。
-本棒工作台 / 工作分支 / 基准 commit：Linux 开发机的项目工作副本 / `main`（合入 `hub-private-auth`） / `7566682`。
-文件清单及验证记录：`main` 与 `hub-private-auth` 单测、两条 CI 同等 Ruff 检查与 `node --check` 均通过，并发布 `v1.7.0` 标签。
+当前负责人 / 状态 / 更新时间：`Antigravity`（`antigravity@legion`） · Liquid Glass 双主题看板升级已通过 Linux 全量验证并合入 `main`（未打新版本 tag） · 2027-01-01 21:16 CST (UTC+8)。
+本棒工作台 / 工作分支 / 基准 commit：Windows 本机 `legion` / `main`（fast-forward 合入 `feat/dashboard-liquid-glass` `271b09a`） / `6a25b35509ddf6d38538823530f53b66348ef2dc`。
+文件清单及验证记录：改动 `agy_multi/usage.py` 与 `tests/test_usage.py`；本机定向单测/Ruff/浏览器 QA 通过，Hub Linux（`@namowen` 任务 `#17`）Py3.12 全量 `pytest -v`（161/161）、双 Ruff 及 `gitleaks` 全部 exit 0。
+- `发布基线 commit`：`271b09a000e9cd6aa5c685efcace7ad0a626b9db`（合入 `main`，未打新版本 tag）
+- `回滚基线 commit`：`6a25b35509ddf6d38538823530f53b66348ef2dc`
+- `配置/数据库变更`：否
 
 ---
 
@@ -20,6 +23,9 @@ GitHub：`https://github.com/awu5425/agy-multi.git`（ops 单向同步副本）
 - **本地开发入口**：`agy-multi --help` 可确认 CLI；需要看板时使用独立本地环境和显式 `--host 127.0.0.1 --port <空闲端口>`，不触碰 Hub 的常驻服务。
 - **配置如何加载**：项目根 `.env` 不会自动加载。源码默认读取 `~/.config/agy-multi/env`，不存在时回退 `oauth.env`；既有进程环境值优先。模板只是变量清单，真实配置由 ops 经授权注入或放到实际支持的位置。CLI 的 host/port 应显式传参，不能假设模板值一定覆盖 CLI 默认值。
 - **最近验证**：
+  - 2027-01-01（Liquid Glass 双主题看板升级，`feat/dashboard-liquid-glass` → `main`）：基准 `6a25b35509ddf6d38538823530f53b66348ef2dc`，目标 `271b09a000e9cd6aa5c685efcace7ad0a626b9db`；仅改动 `agy_multi/usage.py` 与 `tests/test_usage.py`（未改 `pyproject.toml` / `CHANGELOG.md` / 版本 tag）。
+    - **本机 Windows（Python 3.12.10）**：`python -X utf8 -m pytest tests/test_usage.py tests/test_remote_peers.py tests/test_server.py -v` **`46 passed`**；全量 `158 passed, 1 skipped, 2 failed`（仅 2 条基线既有 Windows `tests/test_runner.py` 失败）；两条 Ruff 检查（`uvx ruff check`）均 exit 0；静态快照实机浏览器 QA（`1440×900` 深色/暖黄浅色/全 EN 零残留中文/曲线无 `NaN`/抽屉弹窗及移动端 `390×844` 无溢出）全过。
+    - **Hub Linux 隔离验证（`@namowen` 任务 `#17`）**：Python 3.12 全量 `pytest -v` **`161 passed / 0 failed`（exit 0，20.80s）**，含 `node --check` / `node -e` 的 10 个测试函数全过；两条 CI 同等 Ruff 规则均 `All checks passed`（exit 0）；`gitleaks detect --log-opts 6a25b355..271b09a0` **`no leaks found`（exit 0）**。附带非阻塞发现：Py3.14.9 下 `agy_multi/cli.py:1790` `--min-buffer` help 字符串 `"5%"` 未转义为 `"5%%"`（`v1.2.0` `ab4b63a` 引入，main 基线同样复现，后续单独修复）。
   - 2026-12-20（发布 `v1.7.0`：`Gemini Helium` 支持与 Free 仅周额修正）：基准 `7566682`（`main`，并同步合入 `hub-private-auth`）；更新 `agy_multi/usage.py`、`agy_multi/__init__.py`、`tests/test_usage.py`、`pyproject.toml`、`CHANGELOG.md` 与 `HANDOFF.md`；新增 2 项回归用例并扩展 `test_normalize_model_family()`，已通过 `pytest`（含 `node --check`）与两条 CI 同等 Ruff 规则检查。
   - 2026-12-12（防风控机制代码与文档全量拉齐）：基准 `5505974`（`main`，并同步合入 `hub-private-auth`），Linux / Python 3.12.3，`.venv` 隔离环境；合入 `8820970` 的公开改动（`runner.py`、`test_runner.py`、`CHANGELOG.md`），清理 `_watchdog_loop` 死分支，对齐 `--no-auto-relay` / 看板文案，补齐 `fetch_subscription()` `403/429` 熔断退避与 `VERIFICATION_REQUIRED` 前后端/CLI 展示，更新 `README.md`、`README_zh.md`、`PRD.md`、`SECURITY.md`、`CHANGELOG.md`、`HANDOFF.md` 与 `graphify-out/`；新增 2 项单测并扩充 `runner` 回归断言。`main` pytest **158 passed / exit 0**，两条 CI 同等 Ruff 检查 exit 0，`gitleaks` 0 leaks。
   - 2026-12-10（`auto_relay=False` 零后台配额轮询防 `VALIDATION_REQUIRED`）：基准 `e9135e0`（分支 `hub-private-auth`），Linux / Python 3.12.3，`.venv` 隔离环境；改动 `agy_multi/runner.py`、`tests/test_runner.py`、`CHANGELOG.md`、`HANDOFF.md` 与 `graphify-out/`；新增 1 项回归用例。pytest **159 passed / exit 0**，两条 CI 同等 Ruff 检查 exit 0，`gitleaks` 0 leaks。
