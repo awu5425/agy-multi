@@ -2639,2063 +2639,1344 @@ def get_all_usage(
 
 
 def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
-    """Renders a modern, responsive single-page HTML usage dashboard with calendar heatmap and dual quota gauges."""
-    json_data = json.dumps(usage_data, ensure_ascii=False)
+    """Renders a self-contained dual-theme Liquid Glass HTML usage dashboard with concentric semi-arc gauges."""
+    safe_json = json.dumps(usage_data, ensure_ascii=False).replace("</", "<\\/")
+    return _DASHBOARD_HTML_TEMPLATE.replace("__AGY_USAGE_DATA_JSON__", safe_json)
 
-    html = f"""<!DOCTYPE html>
+
+_DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Antigravity Multi-Account Usage Dashboard</title>
+  <meta name="color-scheme" content="light dark">
+  <script id="theme-init">
+    try {
+      var saved = localStorage.getItem("color-scheme");
+      document.querySelector('meta[name="color-scheme"]').content = saved || "light dark";
+    } catch (_) {}
+  </script>
+  <title>agy-multi — 多账号监控看板</title>
   <style>
-    :root {{
-      --bg: #090d16;
-      --card-bg: rgba(18, 26, 43, 0.75);
-      --card-border: rgba(255, 255, 255, 0.08);
-      --card-hover: rgba(255, 255, 255, 0.14);
-      --text-main: #f1f5f9;
-      --text-muted: #94a3b8;
-      --accent-blue: #38bdf8;
-      --accent-cyan: #06b6d4;
-      --accent-purple: #a855f7;
-      --accent-green: #10b981;
-      --accent-amber: #f59e0b;
-      --accent-rose: #f43f5e;
-      --glow-blue: rgba(56, 189, 248, 0.15);
-    }}
+    :root {
+      color-scheme: light dark;
 
-    * {{
-      box-sizing: border-box;
-      margin: 0;
-      padding: 0;
-    }}
+      /* Spring & fluid easing tokens */
+      --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+      --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+      --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+      --spring-jelly: linear(
+        0, 0.009, 0.035 2.1%, 0.141 4.4%, 0.723 12.9%, 0.938 16.7%, 1.017 19.3%,
+        1.077 22.1%, 1.102 25.1%, 1.095 28.4%, 1.045 35.1%, 0.996 42.4%,
+        0.979 48.2%, 0.986 58.6%, 1.003 72.1%, 1
+      );
+      --spring-fluid: linear(
+        0, 0.012, 0.048 2.4%, 0.193 5.3%, 0.562 11.4%, 0.808 17.2%, 0.941 23.2%,
+        0.994 29.8%, 1.008 36.8%, 1.004 48.4%, 1 68%, 1
+      );
 
-    body {{
-      font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
-      background-color: var(--bg);
-      background-image: 
-        radial-gradient(at 0% 0%, rgba(56, 189, 248, 0.08) 0px, transparent 50%),
-        radial-gradient(at 100% 100%, rgba(168, 85, 247, 0.08) 0px, transparent 50%),
-        radial-gradient(at 50% 50%, rgba(15, 23, 42, 0.5) 0px, transparent 100%);
-      color: var(--text-main);
+      /* Dynamic buffer threshold updated by slider */
+      --buffer-pct: 5%;
+
+      /* Studio Canvas: Warm Cream-Ivory Daylight (zero cyan) / Jewel-Muted Night */
+      --bg-canvas: light-dark(#F5F1E8, #090A0E);
+      --bg-light-top: light-dark(rgba(255, 253, 247, 0.96), rgba(91, 180, 229, 0.06));
+      --bg-light-left: light-dark(rgba(217, 159, 67, 0.075), rgba(91, 180, 229, 0.045));
+      --bg-light-right: light-dark(rgba(186, 132, 86, 0.055), rgba(164, 139, 224, 0.045));
+
+      /* Liquid Glass Material Tokens */
+      --glass-card-bg: light-dark(rgba(255, 253, 248, 0.74), rgba(20, 22, 29, 0.58));
+      --glass-card-bg-hover: light-dark(rgba(255, 253, 249, 0.86), rgba(26, 29, 37, 0.66));
+      --glass-dock-bg: light-dark(rgba(255, 252, 245, 0.82), rgba(16, 18, 24, 0.66));
+      --glass-well-bg: light-dark(rgba(45, 36, 24, 0.055), rgba(255, 255, 255, 0.06));
+      --glass-thumb-bg: light-dark(rgba(255, 254, 250, 0.96), rgba(255, 255, 255, 0.145));
+      --glass-thumb-border: light-dark(rgba(255, 254, 250, 0.98), rgba(255, 255, 255, 0.20));
+      --glass-thumb-shadow: light-dark(
+        0 1px 2px rgba(45, 36, 24, 0.08), 0 4px 12px rgba(45, 36, 24, 0.06),
+        0 1px 2px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.24)
+      );
+      --glass-border: light-dark(rgba(45, 36, 24, 0.095), rgba(255, 255, 255, 0.095));
+      --glass-border-strong: light-dark(rgba(45, 36, 24, 0.18), rgba(255, 255, 255, 0.18));
+      --glass-border-subtle: light-dark(rgba(45, 36, 24, 0.06), rgba(255, 255, 255, 0.06));
+      --glass-rim: inset 0 1px 0 light-dark(rgba(255, 254, 250, 0.96), rgba(255, 255, 255, 0.11));
+      --glass-shadow: light-dark(
+        0 1px 2px rgba(45, 36, 24, 0.04), 0 10px 28px -12px rgba(45, 36, 24, 0.10),
+        0 14px 36px -14px rgba(0, 0, 0, 0.60)
+      );
+      --glass-dock-shadow: light-dark(
+        0 1px 3px rgba(45, 36, 24, 0.05), 0 12px 32px -12px rgba(45, 36, 24, 0.14),
+        0 16px 40px -12px rgba(0, 0, 0, 0.68)
+      );
+      --glass-sheen: light-dark(rgba(255, 253, 245, 0.46), rgba(255, 255, 255, 0.06));
+
+      --bg-solid-fallback: light-dark(#FCF9F2, #15171E);
+      --bg-elevated: light-dark(rgba(45, 36, 24, 0.038), rgba(255, 255, 255, 0.045));
+      --bg-hover: light-dark(rgba(45, 36, 24, 0.065), rgba(255, 255, 255, 0.075));
+
+      /* Text Hierarchy: Espresso Ink (Light) / Crisp Platinum (Dark) */
+      --text-primary: light-dark(#1F1B16, #EEF1F6);
+      --text-secondary: light-dark(#5C5449, #A0A8B6);
+      --text-muted: light-dark(#8A8072, #6E7685);
+
+      /* Light: Warm Burnished Ochre & Plum (Zero Cyan) | Dark: Jewel-Muted Sapphire & Lavender */
+      --accent: light-dark(#B86A1F, #5BB4E5);
+      --accent-soft: light-dark(rgba(184, 106, 31, 0.10), rgba(91, 180, 229, 0.14));
+      --accent-border: light-dark(rgba(184, 106, 31, 0.28), rgba(91, 180, 229, 0.30));
+
+      --pool-gemini: light-dark(#B86A1F, #5BB4E5);
+      --pool-gemini-soft: light-dark(rgba(184, 106, 31, 0.36), rgba(91, 180, 229, 0.38));
+      --pool-other: light-dark(#6E52A8, #A48BE0);
+      --pool-other-soft: light-dark(rgba(110, 82, 168, 0.34), rgba(164, 139, 224, 0.38));
+
+      /* Semantic Statuses */
+      --status-green: light-dark(#2E7D52, #34C789);
+      --status-green-bg: light-dark(rgba(46, 125, 82, 0.10), rgba(52, 199, 137, 0.13));
+      --status-green-border: light-dark(rgba(46, 125, 82, 0.26), rgba(52, 199, 137, 0.28));
+
+      --status-amber: light-dark(#B86E0E, #E5A445);
+      --status-amber-bg: light-dark(rgba(184, 110, 14, 0.11), rgba(229, 164, 69, 0.14));
+      --status-amber-border: light-dark(rgba(184, 110, 14, 0.28), rgba(229, 164, 69, 0.30));
+
+      --status-red: light-dark(#C43E3E, #E2646B);
+      --status-red-bg: light-dark(rgba(196, 62, 62, 0.09), rgba(226, 100, 107, 0.14));
+      --status-red-border: light-dark(rgba(196, 62, 62, 0.26), rgba(226, 100, 107, 0.30));
+
+      /* Tier Tints */
+      --tier-ultra-fg: light-dark(#A16207, #E8BE6E);
+      --tier-ultra-bg: light-dark(rgba(200, 125, 20, 0.12), rgba(232, 190, 110, 0.13));
+      --tier-ultra-border: light-dark(rgba(200, 125, 20, 0.30), rgba(232, 190, 110, 0.32));
+
+      --tier-pro-fg: light-dark(#9A5B18, #7CC4EA);
+      --tier-pro-bg: light-dark(rgba(184, 106, 31, 0.10), rgba(91, 180, 229, 0.12));
+      --tier-pro-border: light-dark(rgba(184, 106, 31, 0.25), rgba(91, 180, 229, 0.26));
+
+      --tier-jio-fg: light-dark(#2F6E52, #54C4B6);
+      --tier-jio-bg: light-dark(rgba(47, 110, 82, 0.10), rgba(84, 196, 182, 0.12));
+      --tier-jio-border: light-dark(rgba(47, 110, 82, 0.25), rgba(84, 196, 182, 0.28));
+
+      --track-bg: light-dark(rgba(45, 36, 24, 0.09), rgba(255, 255, 255, 0.10));
+      --tick-color: light-dark(#1F1B16, #EEF1F6);
+
+      --btn-primary-bg: light-dark(#241E18, #5BB4E5);
+      --btn-primary-fg: light-dark(#FCF9F2, #07121A);
+      --btn-primary-hover: light-dark(#382F26, #72C2EC);
+
+      /* Heatmap: Botanical Olive (Light) / Emerald Jade (Dark) */
+      --hm-0: light-dark(rgba(45, 36, 24, 0.06), rgba(255, 255, 255, 0.045));
+      --hm-1: light-dark(#DCE5CF, #16362A);
+      --hm-2: light-dark(#AAC597, #1F5B45);
+      --hm-3: light-dark(#679C60, #2A8865);
+      --hm-4: light-dark(#336F3B, #45B88B);
+
+      /* Trend Chart Series: Zero-Cyan Warm (Light) / Jewel-Muted (Dark) */
+      --series-total: light-dark(#B86A1F, #5BB4E5);
+      --series-argon: light-dark(#B86A1F, #5BB4E5);
+      --series-flash: light-dark(#2E7D52, #42BE8C);
+      --series-claude: light-dark(#6E52A8, #A48BE0);
+      --series-neon: light-dark(#3B5B8A, #E5A445);
+      --series-carbon: light-dark(#8C5B32, #67B7D1);
+      --series-helium: light-dark(#B44B66, #DD7998);
+      --series-hydrogen: light-dark(#5C6B73, #8EA4F0);
+      --series-pro: light-dark(#A16207, #E8BE6E);
+      --series-gpt: light-dark(#6E52A8, #54C4B6);
+      --series-other: light-dark(#8A8072, #8B95A7);
+      --series-prompt: light-dark(#B86A1F, #5BB4E5);
+      --series-cached: light-dark(#6E52A8, #A48BE0);
+      --series-output: light-dark(#2E7D52, #42BE8C);
+      --series-thinking: light-dark(#B86E0E, #E5A445);
+
+      --backdrop-bg: light-dark(rgba(36, 30, 22, 0.24), rgba(0, 0, 0, 0.56));
+      --tooltip-bg: light-dark(rgba(255, 253, 248, 0.94), rgba(22, 24, 32, 0.88));
+      --tooltip-shadow: light-dark(0 12px 32px rgba(45, 36, 24, 0.14), 0 14px 36px rgba(0, 0, 0, 0.62));
+      --overlay-bg: light-dark(rgba(252, 249, 242, 0.92), rgba(18, 20, 27, 0.84));
+      --overlay-shadow: light-dark(0 24px 64px rgba(45, 36, 24, 0.18), 0 26px 68px rgba(0, 0, 0, 0.72));
+
+      --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+      --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+      --radius-sm: 7px;
+      --radius-md: 10px;
+      --radius-lg: 15px;
+      --radius-dock: 18px;
+      --radius-pill: 9999px;
+    }
+
+    :root:has(> head > meta[name="color-scheme"][content="dark"]) { color-scheme: dark; }
+    :root:has(> head > meta[name="color-scheme"][content="light"]) { color-scheme: light; }
+
+    .theme-icon-dark { display: none; }
+    .theme-icon-light { display: block; }
+    @media (prefers-color-scheme: dark) {
+      :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .theme-icon-dark { display: block; }
+      :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .theme-icon-light { display: none; }
+    }
+    :root:has(> head > meta[name="color-scheme"][content="dark"]) .theme-icon-dark { display: block; }
+    :root:has(> head > meta[name="color-scheme"][content="dark"]) .theme-icon-light { display: none; }
+
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    html {
+      font-family: var(--font-sans);
+      font-size: 13.5px;
+      line-height: 1.45;
+      background-color: var(--bg-canvas);
+      color: var(--text-primary);
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+    }
+
+    body {
       min-height: 100vh;
-      padding: 2rem 1.5rem;
-      line-height: 1.5;
+      background-color: var(--bg-canvas);
+      background-image:
+        radial-gradient(ellipse 85% 48% at 50% -12%, var(--bg-light-top) 0%, transparent 65%),
+        radial-gradient(circle at 10% 24%, var(--bg-light-left) 0%, transparent 40%),
+        radial-gradient(circle at 90% 76%, var(--bg-light-right) 0%, transparent 42%);
+      background-attachment: fixed;
+      color: var(--text-primary);
       overflow-x: hidden;
-    }}
+    }
 
-    .container {{
-      max-width: 1440px;
-      margin: 0 auto;
-    }}
+    ::selection { background-color: var(--accent-soft); color: var(--text-primary); }
+    .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+    .tabular { font-variant-numeric: tabular-nums; }
 
-    /* Header */
-    header {{
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      margin-bottom: 2rem;
-      padding-bottom: 1.5rem;
-      border-bottom: 1px solid var(--card-border);
-      flex-wrap: wrap;
-      gap: 1rem;
-    }}
+    .icon {
+      width: 14px; height: 14px; flex-shrink: 0;
+      stroke: currentColor; stroke-width: 1.5; fill: none;
+      stroke-linecap: round; stroke-linejoin: round;
+    }
+    .icon-sm { width: 13px; height: 13px; }
 
-    .logo-area {{
-      display: flex;
-      align-items: center;
-      gap: 0.85rem;
-      min-width: 0;
-    }}
-
-    .logo-badge {{
-      width: 44px;
-      height: 44px;
-      min-width: 44px;
-      border-radius: 12px;
-      background: linear-gradient(135deg, #0284c7, #8b5cf6);
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      box-shadow: 0 0 20px rgba(56, 189, 248, 0.35);
-    }}
-
-    .logo-badge svg {{
-      width: 24px;
-      height: 24px;
-      fill: #fff;
-    }}
-
-    .brand-info {{
-      display: flex;
-      flex-direction: column;
-      gap: 0.2rem;
-      min-width: 0;
-    }}
-
-    .brand-row {{
-      display: flex;
-      align-items: baseline;
-      gap: 0.5rem;
-      flex-wrap: wrap;
-    }}
-
-    .brand-name {{
-      font-size: 1.4rem;
-      font-weight: 800;
-      letter-spacing: -0.02em;
-      font-family: 'JetBrains Mono', monospace;
-      background: linear-gradient(135deg, #38bdf8 0%, #818cf8 50%, #c084fc 100%);
-      -webkit-background-clip: text;
-      -webkit-text-fill-color: transparent;
-      line-height: 1.2;
-    }}
-
-    .brand-sep {{
-      color: rgba(148, 163, 184, 0.4);
-      font-weight: 300;
-      font-size: 1.15rem;
-      user-select: none;
-    }}
-
-    .brand-title {{
-      font-size: 1.15rem;
-      font-weight: 600;
-      color: #f1f5f9;
-      margin: 0;
-      letter-spacing: -0.01em;
-      line-height: 1.2;
-      white-space: nowrap;
-    }}
-
-    .subtitle {{
-      font-size: 0.8125rem;
-      color: var(--text-muted);
-      margin: 0;
-      line-height: 1.3;
-    }}
-
-    .header-actions {{
-      display: flex;
-      align-items: center;
-      gap: 0.75rem;
-    }}
-
-    .btn {{
-      padding: 0.5rem 1rem;
-      border-radius: 8px;
-      font-size: 0.8125rem;
-      font-weight: 600;
-      cursor: pointer;
-      display: inline-flex;
-      align-items: center;
-      gap: 0.5rem;
-      transition: all 0.2s;
-      border: 1px solid var(--card-border);
-      background: var(--card-bg);
-      color: var(--text-main);
-      backdrop-filter: blur(12px);
-    }}
-
-    .btn:hover {{
-      border-color: var(--card-hover);
-      background: rgba(255, 255, 255, 0.06);
-      transform: translateY(-1px);
-    }}
-
-    .btn.btn-active-mask {{
-      border-color: rgba(56, 189, 248, 0.45);
-      background: rgba(56, 189, 248, 0.14);
-      color: #38bdf8;
-    }}
-
-    .btn-primary {{
-      background: linear-gradient(135deg, #0284c7, #2563eb);
-      border: none;
-      color: #fff;
-      box-shadow: 0 4px 12px rgba(37, 99, 235, 0.3);
-    }}
-
-    .btn-primary:hover {{
-      background: linear-gradient(135deg, #0369a1, #1d4ed8);
-    }}
-
-    .badge-live {{
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      padding: 0.35rem 0.75rem;
-      border-radius: 9999px;
-      font-size: 0.75rem;
-      font-weight: 600;
-      background: rgba(16, 185, 129, 0.1);
-      color: var(--accent-green);
-      border: 1px solid rgba(16, 185, 129, 0.2);
-    }}
-
-    .badge-live .dot {{
-      width: 6px;
-      height: 6px;
-      border-radius: 50%;
-      background: var(--accent-green);
-      animation: pulse 2s infinite;
-    }}
-
-    @keyframes pulse {{
-      0% {{ box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.7); }}
-      70% {{ box-shadow: 0 0 0 8px rgba(16, 185, 129, 0); }}
-      100% {{ box-shadow: 0 0 0 0 rgba(16, 185, 129, 0); }}
-    }}
-
-    /* Global Ribbon */
-    .ribbon {{
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
-      gap: 1rem;
-      margin-bottom: 2rem;
-    }}
-
-    .stat-card {{
-      background: var(--card-bg);
-      border: 1px solid var(--card-border);
-      border-radius: 14px;
-      padding: 1.25rem;
-      backdrop-filter: blur(12px);
+    /* Liquid Glass Surface Primitive */
+    .glass-surface {
+      background: var(--glass-card-bg);
+      backdrop-filter: blur(22px) saturate(165%);
+      -webkit-backdrop-filter: blur(22px) saturate(165%);
+      border: 1px solid var(--glass-border);
+      box-shadow: var(--glass-rim), var(--glass-shadow);
       position: relative;
-      overflow: hidden;
-    }}
+    }
 
-    .stat-card::after {{
-      content: '';
-      position: absolute;
-      top: 0;
-      left: 0;
-      right: 0;
-      height: 2px;
-      background: linear-gradient(90deg, transparent, var(--accent-blue), transparent);
-      opacity: 0.4;
-    }}
-
-    .stat-label {{
-      font-size: 0.75rem;
-      font-weight: 600;
-      text-transform: uppercase;
-      letter-spacing: 0.05em;
-      color: var(--text-muted);
-      margin-bottom: 0.35rem;
-    }}
-
-    .stat-value {{
-      font-size: 1.75rem;
-      font-weight: 800;
-      letter-spacing: -0.03em;
-      color: #fff;
-      display: flex;
-      align-items: baseline;
-      gap: 0.35rem;
-    }}
-
-    .stat-unit {{
-      font-size: 0.8125rem;
-      font-weight: 500;
-      color: var(--text-muted);
-    }}
-
-    .stat-sub {{
-      font-size: 0.75rem;
-      color: var(--text-muted);
-      margin-top: 0.5rem;
-      display: flex;
-      justify-content: space-between;
-      gap: 0.4rem;
-      flex-wrap: wrap;
-    }}
-
-    .stat-sub-grid {{
-      display: grid;
-      grid-template-columns: repeat(2, 1fr);
-      gap: 0.35rem 0.5rem;
-      font-size: 0.715rem;
-    }}
-
-    .stat-sub-grid span {{
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }}
-
-    /* Accounts Grid */
-    .accounts-grid {{
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
-      gap: 1.25rem;
-      margin-bottom: 2.5rem;
-    }}
-
-    .account-card {{
-      background: var(--card-bg);
-      border: 1px solid var(--card-border);
-      border-radius: 16px;
-      padding: 1.5rem;
-      backdrop-filter: blur(12px);
-      transition: all 0.25s ease;
-      display: flex;
-      flex-direction: column;
-      position: relative;
-    }}
-
-    .account-card.card-ultra {{
-      border-color: rgba(168, 85, 247, 0.35);
-      background: linear-gradient(180deg, rgba(168, 85, 247, 0.06) 0%, rgba(18, 26, 43, 0.85) 100%);
-    }}
-
-    .account-card.card-exhausted {{
-      border-color: rgba(244, 63, 94, 0.3);
-      background: linear-gradient(180deg, rgba(244, 63, 94, 0.05) 0%, rgba(18, 26, 43, 0.85) 100%);
-    }}
-
-    .tier-badge {{
-      display: inline-flex;
-      align-items: center;
-      gap: 3px;
-      font-family: 'JetBrains Mono', monospace;
-      font-size: 0.65rem;
-      font-weight: 800;
-      letter-spacing: 0.04em;
-      padding: 0.22rem 0.55rem;
-      border-radius: 9999px;
-      white-space: nowrap;
-      flex-shrink: 0;
-      text-transform: uppercase;
-    }}
-
-    .tier-badge.tier-ultra-20x {{
-      background: linear-gradient(135deg, rgba(245, 158, 11, 0.24), rgba(168, 85, 247, 0.26));
-      color: #fde68a;
-      border: 1px solid rgba(251, 191, 36, 0.5);
-      box-shadow: 0 0 12px rgba(245, 158, 11, 0.22);
-    }}
-
-    .tier-badge.tier-ultra-5x {{
-      background: linear-gradient(135deg, rgba(56, 189, 248, 0.22), rgba(168, 85, 247, 0.24));
-      color: #bae6fd;
-      border: 1px solid rgba(56, 189, 248, 0.48);
-      box-shadow: 0 0 10px rgba(56, 189, 248, 0.18);
-    }}
-
-    .tier-badge.tier-pro {{
-      background: rgba(59, 130, 246, 0.14);
-      color: #93c5fd;
-      border: 1px solid rgba(96, 165, 250, 0.32);
-    }}
-
-    .tier-badge.tier-jio {{
-      background: rgba(20, 184, 166, 0.14);
-      color: #5eead4;
-      border: 1px solid rgba(45, 212, 191, 0.34);
-    }}
-
-    .tier-badge.tier-free {{
-      background: rgba(148, 163, 184, 0.12);
-      color: #94a3b8;
-      border: 1px solid rgba(148, 163, 184, 0.28);
-    }}
-
-    .account-card:hover {{
-      border-color: var(--card-hover);
-      box-shadow: 0 8px 30px rgba(0, 0, 0, 0.35);
-      transform: translateY(-2px);
-    }}
-
-    .acc-header {{
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      margin-bottom: 0.65rem;
-      gap: 0.5rem;
-      min-width: 0;
-    }}
-
-    .acc-title-area {{
-      display: flex;
-      align-items: center;
-      gap: 0.75rem;
-      min-width: 0;
-      flex: 1;
-      overflow: hidden;
-    }}
-
-    .acc-id-badge {{
-      width: 34px;
-      height: 34px;
-      border-radius: 8px;
-      background: rgba(255, 255, 255, 0.06);
-      border: 1px solid var(--card-border);
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      font-weight: 700;
-      font-size: 0.875rem;
-      color: var(--accent-blue);
-      font-family: 'JetBrains Mono', monospace;
-      flex-shrink: 0;
-    }}
-
-    .acc-name {{
-      font-size: 1.125rem;
-      font-weight: 700;
-      color: #fff;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }}
-
-    .acc-email {{
-      font-size: 0.75rem;
-      color: var(--text-muted);
-      font-family: 'JetBrains Mono', monospace;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-      max-width: 100%;
-    }}
-
-    .acc-status-row {{
-      display: flex;
-      align-items: center;
-      margin-bottom: 1rem;
-      min-width: 0;
-    }}
-
-    .btn-relay-card {{
-      background: rgba(56, 189, 248, 0.12);
-      border: 1px solid rgba(56, 189, 248, 0.3);
-      color: var(--accent-blue);
-      border-radius: 6px;
-      padding: 0.22rem 0.55rem;
-      font-size: 0.6875rem;
-      font-weight: 700;
-      cursor: pointer;
-      display: inline-flex;
-      align-items: center;
-      gap: 0.3rem;
-      transition: all 0.2s ease;
-      white-space: nowrap;
-      flex-shrink: 0;
-    }}
-    .btn-relay-card:hover {{
-      background: rgba(56, 189, 248, 0.25);
-      border-color: rgba(56, 189, 248, 0.5);
-      color: #fff;
-      transform: translateY(-1px);
-    }}
-    .btn-relay-card.disabled {{
-      background: rgba(255, 255, 255, 0.04) !important;
-      border: 1px solid rgba(255, 255, 255, 0.1) !important;
-      color: var(--text-muted) !important;
-      opacity: 0.4 !important;
-      cursor: not-allowed !important;
-      pointer-events: auto !important;
-      box-shadow: none !important;
-      transform: none !important;
-    }}
-    .btn-relay-card.disabled:hover {{
-      background: rgba(255, 255, 255, 0.04) !important;
-      border-color: rgba(255, 255, 255, 0.1) !important;
-      color: var(--text-muted) !important;
-      transform: none !important;
-    }}
-
-    /* Usability Badges */
-    .status-tag {{
-      font-size: 0.6875rem;
-      font-weight: 700;
-      padding: 0.28rem 0.55rem;
-      border-radius: 9999px;
-      letter-spacing: 0.03em;
-      white-space: nowrap;
-      flex-shrink: 0;
-    }}
-
-    .status-tag.status-ready {{
-      background: rgba(5, 150, 105, 0.15);
-      color: #10b981;
-      border: 1px solid rgba(5, 150, 105, 0.3);
-    }}
-
-    .status-tag.status-cooldown {{
-      background: rgba(6, 182, 212, 0.15);
-      color: #22d3ee;
-      border: 1px solid rgba(6, 182, 212, 0.3);
-    }}
-
-    .status-tag.status-exhausted {{
-      background: rgba(244, 63, 94, 0.18);
-      color: #fb7185;
-      border: 1px solid rgba(244, 63, 94, 0.35);
-    }}
-
-    .status-tag.status-warning,
-    .status-tag.status-pending {{
-      background: rgba(184, 134, 11, 0.15);
-      color: #d4a017;
-      border: 1px solid rgba(184, 134, 11, 0.35);
-    }}
-
-    .status-tag.status-not-auth {{
-      background: rgba(148, 163, 184, 0.15);
-      color: #cbd5e1;
-      border: 1px solid rgba(148, 163, 184, 0.3);
-    }}
-
-    /* Warning Banner for Exhausted Quota */
-    .quota-exhausted-banner {{
-      background: rgba(244, 63, 94, 0.12);
-      border: 1px solid rgba(244, 63, 94, 0.25);
-      border-radius: 8px;
-      padding: 0.5rem 0.75rem;
-      margin-bottom: 0.75rem;
-      font-size: 0.75rem;
-      color: #fecdd3;
-      display: flex;
-      align-items: flex-start;
-      gap: 0.5rem;
-    }}
-
-    /* Metrics Section */
-    .metric-block {{
-      background: rgba(255, 255, 255, 0.03);
-      border: 1px solid rgba(255, 255, 255, 0.04);
-      border-radius: 12px;
-      padding: 1rem;
-      margin-bottom: 0.875rem;
-    }}
-
-    .metric-row {{
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      margin-bottom: 0.5rem;
-    }}
-
-    .metric-title {{
-      font-size: 0.8125rem;
-      font-weight: 600;
-      color: #cbd5e1;
-      display: flex;
-      align-items: center;
-      gap: 0.4rem;
-    }}
-
-    .metric-badge {{
-      font-size: 0.6875rem;
-      padding: 0.15rem 0.4rem;
-      border-radius: 4px;
-      font-weight: 700;
-      background: rgba(56, 189, 248, 0.15);
-      color: var(--accent-blue);
-    }}
-
-    .metric-val {{
-      font-size: 1.125rem;
-      font-weight: 700;
-      font-family: 'JetBrains Mono', monospace;
-      color: #fff;
-    }}
-
-    .progress-bar-wrapper {{
-      display: flex;
-      align-items: center;
-      gap: 0.75rem;
-      margin-top: 0.5rem;
-      margin-bottom: 0.5rem;
-    }}
-
-    .progress-bar-container {{
-      flex: 1;
-      height: 6px;
-      background: rgba(255, 255, 255, 0.06);
-      border-radius: 9999px;
-      overflow: hidden;
-      margin: 0;
-    }}
-
-    .progress-bar {{
-      height: 100%;
-      border-radius: 9999px;
-      background: linear-gradient(90deg, #38bdf8, #818cf8);
-      transition: width 0.6s ease;
-    }}
-
-    .progress-bar.bar-exhausted {{
-      background: linear-gradient(90deg, #f43f5e, #fb7185);
-    }}
-
-    .progress-bar.bar-warning {{
-      background: linear-gradient(90deg, #f59e0b, #fbbf24);
-    }}
-
-    .progress-pct {{
-      font-size: 0.75rem;
-      font-weight: 700;
-      font-family: 'JetBrains Mono', monospace;
-      color: var(--accent-blue);
-      min-width: 36px;
-      text-align: right;
-    }}
-
-    .progress-pct.pct-exhausted {{
-      color: var(--accent-rose);
-    }}
-
-    .progress-pct.pct-warning {{
-      color: var(--accent-amber);
-    }}
-
-    .breakdown-chips {{
-      display: flex;
-      gap: 0.5rem;
-      flex-wrap: wrap;
-      margin-top: 0.5rem;
-    }}
-
-    .chip {{
-      font-size: 0.6875rem;
-      padding: 0.2rem 0.5rem;
-      border-radius: 6px;
-      background: rgba(255, 255, 255, 0.04);
-      color: var(--text-muted);
-      font-family: 'JetBrains Mono', monospace;
-      display: flex;
-      align-items: center;
-      gap: 0.3rem;
-    }}
-
-    .chip strong {{
-      color: #e2e8f0;
-    }}
-
-    .reset-countdown {{
-      margin-top: 0.65rem;
-      padding: 0.45rem 0.65rem;
-      border-radius: 8px;
-      background: rgba(56, 189, 248, 0.08);
-      border: 1px solid rgba(56, 189, 248, 0.2);
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      font-size: 0.75rem;
-    }}
-
-    .reset-countdown.ready {{
-      background: rgba(16, 185, 129, 0.08);
-      border-color: rgba(16, 185, 129, 0.2);
-    }}
-
-    /* Modern Pill / Capsule Quota Progress Bar (Vibrant dynamic gradient, clean naked typography) */
-    .capsule-meter {{
-      position: relative;
-      width: 100%;
-      margin-bottom: 0.5rem;
-    }}
-
-    .capsule-meter:last-child {{
-      margin-bottom: 0;
-    }}
-
-    .capsule-track {{
-      position: relative;
-      width: 100%;
-      height: 26px;
-      border-radius: 9999px;
-      background: rgba(255, 255, 255, 0.05);
-      border: 1px solid rgba(255, 255, 255, 0.1);
-      box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.4);
-      overflow: hidden;
-      display: flex;
-      align-items: center;
-      transition: border-color 0.3s ease, box-shadow 0.3s ease;
-    }}
-
-    .capsule-track.track-green {{
-      border-color: rgba(5, 150, 105, 0.32);
-    }}
-
-    .capsule-track.track-yellow {{
-      border-color: rgba(184, 134, 11, 0.45);
-      box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.4), 0 0 8px rgba(184, 134, 11, 0.18);
-    }}
-
-    .capsule-track.track-red {{
-      border-color: rgba(239, 68, 68, 0.5);
-      box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.4), 0 0 10px rgba(239, 68, 68, 0.18);
-    }}
-
-    .capsule-track.track-disabled {{
-      border-color: rgba(100, 116, 139, 0.2);
-    }}
-
-    .capsule-fill {{
-      position: absolute;
-      top: 0;
-      left: 0;
-      bottom: 0;
-      border-radius: 0;
-      transition: width 0.6s cubic-bezier(0.4, 0, 0.2, 1), background 0.3s ease;
-      pointer-events: none;
-    }}
-
-    .capsule-fill.fill-green {{
-      background: linear-gradient(90deg, #064e3b 0%, #047857 55%, #059669 100%);
-      box-shadow: 0 0 10px rgba(5, 150, 105, 0.2), inset 0 1px 1px rgba(255, 255, 255, 0.15);
-    }}
-
-    .capsule-fill.fill-yellow {{
-      background: linear-gradient(90deg, #714e04 0%, #946907 55%, #b8860b 100%);
-      box-shadow: 0 0 10px rgba(184, 134, 11, 0.2), inset 0 1px 1px rgba(255, 255, 255, 0.15);
-    }}
-
-    .capsule-fill.fill-red {{
-      background: linear-gradient(90deg, #e11d48 0%, #f43f5e 60%, #fb7185 100%);
-      box-shadow: 0 0 12px rgba(244, 63, 94, 0.28), inset 0 1px 1px rgba(255, 255, 255, 0.3);
-    }}
-
-    .capsule-fill.fill-disabled {{
-      background: linear-gradient(90deg, #475569 0%, #64748b 100%);
-    }}
-
-    .capsule-content {{
+    .glass-sheen-card::after {
+      content: "";
       position: absolute;
       inset: 0;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      padding: 0 12px;
-      z-index: 2;
+      border-radius: inherit;
       pointer-events: none;
-      font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    }}
-
-    .capsule-tag {{
-      font-size: 0.75rem;
-      font-weight: 800;
-      letter-spacing: 0.04em;
-      color: #ffffff;
-      text-shadow: 0 1px 2px rgba(0, 0, 0, 0.85), 0 0 3px rgba(0, 0, 0, 0.6);
-      flex-shrink: 0;
-    }}
-
-    .capsule-center {{
-      display: inline-flex;
-      align-items: center;
-      gap: 5px;
-      font-size: 0.71875rem;
-      font-weight: 600;
-      color: rgba(255, 255, 255, 0.95);
-      text-shadow: 0 1px 2px rgba(0, 0, 0, 0.85), 0 0 3px rgba(0, 0, 0, 0.6);
-      white-space: nowrap;
-    }}
-
-    .capsule-pct {{
-      font-size: 0.8125rem;
-      font-weight: 800;
-      color: #ffffff;
-      text-shadow: 0 1px 2px rgba(0, 0, 0, 0.85), 0 0 3px rgba(0, 0, 0, 0.6);
-      flex-shrink: 0;
-    }}
-
-    /* Granular Models Quota Section */
-    .models-container {{
-      display: flex;
-      flex-direction: column;
-      gap: 0.5rem;
-      margin-bottom: 0.875rem;
-    }}
-
-    .model-quota-block {{
-      background: rgba(255, 255, 255, 0.025);
-      border: 1px solid rgba(255, 255, 255, 0.06);
-      border-radius: 10px;
-      padding: 0.45rem 0.6rem;
-      transition: border-color 0.2s ease, background 0.2s ease;
-    }}
-
-    .model-quota-block:hover {{
-      border-color: rgba(255, 255, 255, 0.12);
-      background: rgba(255, 255, 255, 0.04);
-    }}
-
-    .model-header {{
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      margin-bottom: 0.35rem;
-      line-height: 1.2;
-    }}
-
-    .model-name-group {{
-      display: flex;
-      align-items: center;
-      gap: 5px;
-      min-width: 0;
-      flex: 1;
-    }}
-
-    .model-icon {{
-      font-size: 0.8rem;
-      line-height: 1;
-      flex-shrink: 0;
-    }}
-
-    .model-name {{
-      font-size: 0.75rem;
-      font-weight: 700;
-      color: #f1f5f9;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      letter-spacing: -0.01em;
-    }}
-
-    .model-badge {{
-      font-size: 0.5625rem;
-      font-weight: 700;
-      text-transform: uppercase;
-      padding: 1px 4px;
-      border-radius: 4px;
-      letter-spacing: 0.02em;
-      line-height: 1.1;
-      flex-shrink: 0;
-    }}
-
-    .model-badge.tag-new {{
-      background: rgba(56, 189, 248, 0.2);
-      color: #38bdf8;
-      border: 1px solid rgba(56, 189, 248, 0.35);
-    }}
-
-    .model-badge.tag-notice {{
-      background: rgba(245, 158, 11, 0.2);
-      color: #fbbf24;
-      border: 1px solid rgba(245, 158, 11, 0.35);
-    }}
-
-    .model-badge.tag-thinking {{
-      background: rgba(168, 85, 247, 0.2);
-      color: #c084fc;
-      border: 1px solid rgba(168, 85, 247, 0.35);
-    }}
-
-    .model-capsules {{
-      display: flex;
-      flex-direction: column;
-      gap: 3px;
-    }}
-
-    .model-capsules .capsule-meter {{
-      margin-bottom: 0;
-    }}
-
-    .model-capsules .capsule-track {{
-      height: 22px;
-      border-radius: 6px;
-    }}
-
-    .model-capsules .capsule-content {{
-      padding: 0 8px;
-    }}
-
-    .model-capsules .capsule-tag {{
-      font-size: 0.6875rem;
-      font-weight: 800;
-    }}
-
-    .model-capsules .capsule-center {{
-      font-size: 0.6875rem;
-      gap: 4px;
-    }}
-
-    .model-capsules .capsule-pct {{
-      font-size: 0.75rem;
-      font-weight: 800;
-    }}
-
-    /* Sparkline Bar Chart */
-    .chart-container {{
-      margin-top: 0.75rem;
-      display: flex;
-      align-items: flex-end;
-      gap: 4px;
-      height: 48px;
-      padding-top: 4px;
-    }}
-
-    .bar-col {{
-      flex: 1;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      height: 100%;
-      justify-content: flex-end;
-      position: relative;
-    }}
-
-    .bar {{
-      width: 100%;
-      background: rgba(56, 189, 248, 0.35);
-      border-radius: 3px 3px 0 0;
-      transition: all 0.3s ease;
-      min-height: 2px;
-    }}
-
-    .bar-col:hover .bar {{
-      background: var(--accent-blue);
-      box-shadow: 0 0 8px rgba(56, 189, 248, 0.6);
-    }}
-
-    .bar-date {{
-      font-size: 0.5625rem;
-      color: #64748b;
-      margin-top: 4px;
-      font-family: 'JetBrains Mono', monospace;
-    }}
-
-    .acc-footer {{
-      margin-top: auto;
-      padding-top: 0.75rem;
-      border-top: 1px solid rgba(255, 255, 255, 0.05);
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      gap: 0.5rem;
-      flex-wrap: nowrap;
-    }}
-
-    .pid-tag {{
-      font-size: 0.6875rem;
-      font-family: 'JetBrains Mono', monospace;
-      color: var(--text-muted);
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }}
-
-    .pid-tag.active {{
-      color: var(--accent-green);
-    }}
-
-    .alias-pill {{
-      font-size: 0.6875rem;
-      font-family: 'JetBrains Mono', monospace;
-      color: var(--accent-blue);
-      background: rgba(56, 189, 248, 0.08);
-      border: 1px solid rgba(56, 189, 248, 0.2);
-      border-radius: 4px;
-      padding: 2px 6px;
-      white-space: nowrap;
-      flex-shrink: 0;
-    }}
-
-    /* Activity & Trend Combined Section */
-    .activity-section {{
-      background: var(--card-bg);
-      border: 1px solid var(--card-border);
-      border-radius: 16px;
-      padding: 1.5rem;
-      backdrop-filter: blur(12px);
-      margin-bottom: 2.5rem;
-    }}
-
-    .activity-top-bar {{
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      margin-bottom: 1.25rem;
-      flex-wrap: wrap;
-      gap: 1rem;
-      border-bottom: 1px solid rgba(255, 255, 255, 0.06);
-      padding-bottom: 1rem;
-    }}
-
-    .remote-peers-bar {{
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      flex-wrap: wrap;
-      gap: 0.6rem;
-      margin-bottom: 1rem;
-      padding: 0.55rem 0.85rem;
-      border-radius: 10px;
-      background: rgba(56, 189, 248, 0.05);
-      border: 1px solid rgba(56, 189, 248, 0.16);
-      font-size: 0.78rem;
-    }}
-
-    .remote-peers-list {{
-      display: flex;
-      align-items: center;
-      flex-wrap: wrap;
-      gap: 0.5rem;
-    }}
-
-    .peer-pill {{
-      display: inline-flex;
-      align-items: center;
-      gap: 0.4rem;
-      padding: 0.22rem 0.6rem;
-      border-radius: 999px;
-      background: rgba(15, 23, 42, 0.75);
-      border: 1px solid rgba(255, 255, 255, 0.1);
-      color: #e2e8f0;
-      font-size: 0.75rem;
-    }}
-
-    .peer-pill.online {{ border-color: rgba(16, 185, 129, 0.4); }}
-    .peer-pill.offline {{ border-color: rgba(148, 163, 184, 0.28); color: #94a3b8; }}
-
-    .peer-dot {{
-      width: 7px;
-      height: 7px;
-      border-radius: 50%;
-      display: inline-block;
-      flex-shrink: 0;
-    }}
-
-    .peer-dot.online {{ background: #10b981; box-shadow: 0 0 6px rgba(16, 185, 129, 0.7); }}
-    .peer-dot.offline {{ background: #64748b; }}
-
-    .peer-sync-btn {{
-      padding: 0.25rem 0.65rem;
-      border-radius: 7px;
-      border: 1px solid rgba(56, 189, 248, 0.35);
-      background: rgba(56, 189, 248, 0.12);
-      color: #7dd3fc;
-      cursor: pointer;
-      font-size: 0.75rem;
-      font-weight: 600;
-      transition: all 0.15s ease;
-    }}
-
-    .peer-sync-btn:hover {{ background: rgba(56, 189, 248, 0.22); color: #fff; }}
-    .peer-sync-btn:disabled {{ opacity: 0.6; cursor: wait; }}
-
-    .activity-split-grid {{
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 1.25rem;
-      align-items: stretch;
-      min-width: 0;
-    }}
-
-    @media (max-width: 1024px) {{
-      .activity-split-grid {{
-        grid-template-columns: 1fr;
-      }}
-    }}
-
-    .activity-pane {{
-      background: rgba(255, 255, 255, 0.02);
-      border: 1px solid rgba(255, 255, 255, 0.05);
-      border-radius: 12px;
-      padding: 1.25rem;
-      display: flex;
-      flex-direction: column;
-      justify-content: space-between;
-      min-height: 295px;
-      min-width: 0;
-      overflow: hidden;
-    }}
-
-    .pane-header {{
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      margin-bottom: 1rem;
-      flex-wrap: wrap;
-      gap: 0.5rem;
-    }}
-
-    .pane-title {{
-      font-size: 0.875rem;
-      font-weight: 700;
-      color: #fff;
-      display: flex;
-      align-items: center;
-      gap: 0.5rem;
-    }}
-
-    /* Range Selector Buttons */
-    .range-selector {{
-      display: flex;
-      background: rgba(0, 0, 0, 0.35);
-      border-radius: 8px;
-      padding: 2px;
-      gap: 2px;
-      border: 1px solid var(--card-border);
-    }}
-
-    .range-btn {{
-      background: transparent;
-      border: none;
-      color: var(--text-muted);
-      font-size: 0.6875rem;
-      font-weight: 600;
-      padding: 0.25rem 0.6rem;
-      border-radius: 6px;
-      cursor: pointer;
-      transition: all 0.2s ease;
-    }}
-
-    .range-btn:hover {{
-      color: #fff;
-    }}
-
-    .range-btn.active {{
-      background: var(--accent-blue);
-      color: #090d16;
-      font-weight: 700;
-    }}
-
-    /* Heatmap Layout */
-    .heatmap-scroll-wrapper {{
-      height: 160px;
-      min-height: 160px;
-      max-height: 160px;
-      display: flex;
-      align-items: center;
-      overflow-x: auto;
-      padding: 0.25rem 0;
-    }}
-
-    .heatmap-grid-layout {{
-      display: inline-flex;
-      flex-direction: column;
-      gap: 6px;
-    }}
-
-    .heatmap-body {{
-      display: flex;
-      gap: 6px;
-    }}
-
-    .heatmap-days-labels {{
-      display: flex;
-      flex-direction: column;
-      gap: 4px;
-      font-size: 0.625rem;
-      color: #64748b;
-      padding-top: 1px;
-      width: 20px;
-    }}
-
-    .heatmap-days-labels span {{
-      height: 14px;
-      line-height: 14px;
-      text-align: right;
-    }}
-
-    .heatmap-weeks-container {{
-      display: flex;
-      gap: 4px;
-    }}
-
-    .heatmap-week-col {{
-      display: flex;
-      flex-direction: column;
-      gap: 4px;
-    }}
-
-    .heatmap-cell {{
-      width: 14px;
-      height: 14px;
-      border-radius: 3px;
-      background: #1e293b;
-      cursor: pointer;
-      transition: transform 0.15s ease, box-shadow 0.15s ease;
-      position: relative;
-    }}
-
-    .heatmap-cell:hover {{
-      transform: scale(1.35);
-      z-index: 10;
-      box-shadow: 0 0 10px rgba(56, 189, 248, 0.6);
-    }}
-
-    .heatmap-cell.level-0 {{ background: #182234; }}
-    .heatmap-cell.level-1 {{ background: #064e3b; }}
-    .heatmap-cell.level-2 {{ background: #047857; }}
-    .heatmap-cell.level-3 {{ background: #10b981; }}
-    .heatmap-cell.level-4 {{ background: #34d399; box-shadow: 0 0 6px rgba(52, 211, 153, 0.5); }}
-
-    .heatmap-cell.today-cell {{
-      outline: 2px solid var(--accent-cyan);
-      outline-offset: 1px;
-      box-shadow: 0 0 8px rgba(6, 182, 212, 0.85);
-      z-index: 5;
-    }}
-
-    /* Trend Curve Chart */
-    .trend-chart-wrapper {{
-      position: relative;
-      height: 160px;
-      min-height: 160px;
-      max-height: 160px;
-      width: 100%;
-      display: flex;
-      align-items: center;
-    }}
-
-    .trend-chart-svg {{
-      width: 100%;
-      height: 100%;
-      display: block;
-      overflow: visible;
-    }}
-
-    .trend-point {{
-      cursor: pointer;
-      transition: r 0.2s ease, fill 0.2s ease;
-    }}
-
-    .trend-point:hover {{
-      r: 6;
-      fill: #fff;
-      stroke: var(--accent-blue);
-      stroke-width: 3;
-    }}
-
-    /* Unified Bottom Metrics Row & Chips for Both Panes */
-    .pane-metrics-row {{
-      display: flex;
-      gap: 0.4rem;
-      flex-wrap: wrap;
-      margin-top: auto;
-      padding-top: 0.85rem;
-      border-top: 1px solid rgba(255, 255, 255, 0.06);
-      align-items: center;
-      overflow-x: auto;
-    }}
-
-    .metric-chip {{
-      background: rgba(255, 255, 255, 0.03);
-      border: 1px solid rgba(255, 255, 255, 0.08);
-      border-radius: 7px;
-      padding: 0.32rem 0.6rem;
-      font-size: 0.6875rem;
-      color: var(--text-muted);
-      display: inline-flex;
-      align-items: center;
-      gap: 0.35rem;
-      transition: all 0.2s ease;
-      white-space: nowrap;
-    }}
-
-    .metric-chip:hover {{
-      background: rgba(255, 255, 255, 0.06);
-      border-color: rgba(255, 255, 255, 0.16);
-    }}
-
-    .metric-chip strong {{
-      color: #fff;
-      font-family: 'JetBrains Mono', monospace;
-      font-weight: 600;
-    }}
-
-    .metric-chip.highlight-cyan {{
-      background: rgba(6, 182, 212, 0.12);
-      border-color: rgba(6, 182, 212, 0.35);
-      color: #e0f2fe;
-    }}
-
-    .metric-chip.highlight-cyan strong {{
-      color: var(--accent-cyan);
-      font-weight: 700;
-    }}
-
-    .metric-chip .chip-sub {{
-      font-size: 0.625rem;
-      color: var(--text-muted);
-    }}
-
-    .metric-chip.highlight-cyan .chip-sub {{
-      color: var(--accent-cyan);
-      opacity: 0.85;
-    }}
-
-    /* Floating Tooltip */
-    #heatmap-tooltip {{
-      position: fixed;
-      display: none;
-      background: rgba(15, 23, 42, 0.95);
-      border: 1px solid rgba(56, 189, 248, 0.35);
-      border-radius: 10px;
-      padding: 0.75rem 1rem;
-      color: #fff;
-      font-size: 0.75rem;
-      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.6);
-      pointer-events: none;
-      z-index: 1000;
-      backdrop-filter: blur(12px);
-      min-width: 190px;
-    }}
-
-    /* Detailed Table Section */
-    .section-title {{
-      font-size: 1.25rem;
-      font-weight: 700;
-      margin-bottom: 1rem;
-      display: flex;
-      align-items: center;
-      gap: 0.5rem;
-    }}
-
-    .table-card {{
-      background: var(--card-bg);
-      border: 1px solid var(--card-border);
-      border-radius: 16px;
-      overflow-x: auto;
-      backdrop-filter: blur(12px);
-      margin-bottom: 3rem;
-    }}
-
-    .btn-table-expand {{
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      gap: 6px;
-      padding: 8px 24px;
-      font-size: 0.8125rem;
-      font-weight: 600;
-      color: var(--accent-blue);
-      background: rgba(59, 130, 246, 0.08);
-      border: 1px solid rgba(59, 130, 246, 0.25);
-      border-radius: 8px;
-      cursor: pointer;
-      transition: all 0.2s ease;
-    }}
-
-    .btn-table-expand:hover {{
-      background: rgba(59, 130, 246, 0.16);
-      border-color: rgba(59, 130, 246, 0.45);
-      transform: translateY(-1px);
-    }}
-
-    table {{
-
-      width: 100%;
-      border-collapse: collapse;
-      text-align: left;
-      font-size: 0.8125rem;
-    }}
-
-    th {{
-      background: rgba(255, 255, 255, 0.03);
-      padding: 0.875rem 1rem;
-      font-weight: 600;
-      color: var(--text-muted);
-      border-bottom: 1px solid var(--card-border);
-      text-transform: uppercase;
-      font-size: 0.6875rem;
-      letter-spacing: 0.05em;
-    }}
-
-    td {{
-      padding: 0.875rem 1rem;
-      border-bottom: 1px solid rgba(255, 255, 255, 0.04);
-      color: #cbd5e1;
-    }}
-
-    tr:hover td {{
-      background: rgba(255, 255, 255, 0.02);
-    }}
-
-    .mono {{
-      font-family: 'JetBrains Mono', monospace;
-    }}
-
-    /* Filter tabs */
-    .tabs {{
-      display: flex;
-      gap: 0.5rem;
-      margin-bottom: 1rem;
-      overflow-x: auto;
-      padding-bottom: 0.5rem;
-    }}
-
-    .tab-btn {{
-      padding: 0.4rem 0.85rem;
-      border-radius: 8px;
-      font-size: 0.75rem;
-      font-weight: 600;
-      border: 1px solid var(--card-border);
-      background: var(--card-bg);
-      color: var(--text-muted);
-      cursor: pointer;
-      transition: all 0.2s;
-    }}
-
-    .tab-btn.active {{
-      background: rgba(56, 189, 248, 0.15);
-      border-color: rgba(56, 189, 248, 0.3);
-      color: var(--accent-blue);
-    }}
-
-    /* Relay Button & Modal */
-    .btn-relay {{
-      background: linear-gradient(135deg, #0ea5e9, #0284c7);
-      color: #fff;
-      border: none;
-      border-radius: 6px;
-      padding: 0.3rem 0.65rem;
-      font-size: 0.75rem;
-      font-weight: 700;
-      cursor: pointer;
-      display: inline-flex;
-      align-items: center;
-      gap: 0.35rem;
-      transition: all 0.2s ease;
-      box-shadow: 0 2px 6px rgba(14, 165, 233, 0.3);
-      white-space: nowrap;
-    }}
-    .btn-relay:hover {{
-      background: linear-gradient(135deg, #38bdf8, #0ea5e9);
-      box-shadow: 0 4px 12px rgba(56, 189, 248, 0.4);
-      transform: translateY(-1px);
-    }}
-    .btn-relay-quick {{
-      background: rgba(234, 179, 8, 0.2);
-      border: 1px solid rgba(234, 179, 8, 0.4);
-      color: #fef08a;
-      border-radius: 4px;
-      padding: 0.2rem 0.5rem;
-      font-size: 0.6875rem;
-      font-weight: 600;
-      cursor: pointer;
-      transition: all 0.2s ease;
-      white-space: nowrap;
-    }}
-    .btn-relay-quick:hover {{
-      background: rgba(234, 179, 8, 0.35);
-      color: #fff;
-    }}
-    .btn-relay-quick.disabled {{
-      background: rgba(255, 255, 255, 0.04) !important;
-      border: 1px solid rgba(255, 255, 255, 0.1) !important;
-      color: var(--text-muted) !important;
-      opacity: 0.4 !important;
-      cursor: not-allowed !important;
-      pointer-events: auto !important;
-      box-shadow: none !important;
-      transform: none !important;
-    }}
-    .btn-relay-quick.disabled:hover {{
-      background: rgba(255, 255, 255, 0.04) !important;
-      border-color: rgba(255, 255, 255, 0.1) !important;
-      color: var(--text-muted) !important;
-      transform: none !important;
-    }}
-    .modal-overlay {{
-      position: fixed;
-      top: 0;
-      left: 0;
-      width: 100vw;
-      height: 100vh;
-      background: rgba(9, 13, 22, 0.85);
-      backdrop-filter: blur(8px);
-      z-index: 1000;
-      display: none;
-      align-items: center;
-      justify-content: center;
-      padding: 1.5rem;
-    }}
-    .modal-card {{
-      background: #0f172a;
-      border: 1px solid rgba(255, 255, 255, 0.12);
-      border-radius: 16px;
-      width: 100%;
-      max-width: 580px;
-      box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.75);
-      padding: 1.75rem;
-      position: relative;
-    }}
-    .modal-header {{
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      margin-bottom: 1.25rem;
-      padding-bottom: 0.75rem;
-      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-    }}
-    .modal-title {{
-      font-size: 1.1rem;
-      font-weight: 700;
-      color: #fff;
-      display: flex;
-      align-items: center;
-      gap: 0.5rem;
-    }}
-    .modal-close-btn {{
-      background: transparent;
-      border: none;
-      color: var(--text-muted);
-      font-size: 1.25rem;
-      cursor: pointer;
-      line-height: 1;
-    }}
-    .modal-close-btn:hover {{
-      color: #fff;
-    }}
-    .relay-item {{
-      padding: 0.75rem 1rem;
-      background: rgba(255, 255, 255, 0.03);
-      border: 1px solid rgba(255, 255, 255, 0.06);
-      border-radius: 8px;
-      margin-bottom: 0.6rem;
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      cursor: pointer;
-      transition: all 0.2s ease;
-    }}
-    .relay-item:hover, .relay-item.selected {{
-      background: rgba(56, 189, 248, 0.08);
-      border-color: rgba(56, 189, 248, 0.4);
-    }}
-    .relay-item.disabled {{
-      opacity: 0.45 !important;
-      cursor: not-allowed !important;
-      border: 1px dashed rgba(239, 68, 68, 0.3) !important;
-      background: rgba(239, 68, 68, 0.03) !important;
-      box-shadow: none !important;
-      transform: none !important;
-    }}
-    .relay-item.disabled:hover {{
-      border-color: rgba(239, 68, 68, 0.3) !important;
-      background: rgba(239, 68, 68, 0.03) !important;
-      transform: none !important;
-    }}
-    .relay-cmd-box {{
-      background: #020617;
-      border: 1px solid rgba(255, 255, 255, 0.1);
-      border-radius: 8px;
-      padding: 0.75rem 1rem;
-      font-family: 'JetBrains Mono', monospace;
-      font-size: 0.8125rem;
-      color: #38bdf8;
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      margin-top: 1rem;
-    }}
-    .btn-copy-cmd {{
-      background: rgba(255, 255, 255, 0.1);
-      border: none;
-      color: #fff;
-      border-radius: 4px;
-      padding: 0.25rem 0.5rem;
-      font-size: 0.75rem;
-      cursor: pointer;
-    }}
-    .btn-copy-cmd:hover {{
-      background: var(--accent-blue);
-      color: #090d16;
-    }}
-
-    /* Relay Transfer Animation */
-    .relay-anim-container {{
-      margin: 0.75rem 0 1rem 0;
-      padding: 1.1rem 0.85rem;
-      background: radial-gradient(circle at 50% 50%, rgba(15, 23, 42, 0.95), rgba(2, 6, 23, 0.98));
-      border: 1px solid rgba(56, 189, 248, 0.35);
-      border-radius: 12px;
-      box-shadow: 0 0 25px rgba(56, 189, 248, 0.12) inset;
-      position: relative;
-      overflow: hidden;
-      display: none;
-    }}
-    .relay-anim-flex {{
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      position: relative;
-      z-index: 2;
-    }}
-    .relay-node {{
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      width: 95px;
-      text-align: center;
-    }}
-    .relay-node-badge {{
-      width: 44px;
-      height: 44px;
-      border-radius: 50%;
-      background: rgba(30, 41, 59, 0.9);
-      border: 2px solid rgba(56, 189, 248, 0.4);
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      font-size: 1.25rem;
-      transition: all 0.35s ease;
-      box-shadow: 0 0 12px rgba(56, 189, 248, 0.2);
-    }}
-    .relay-node-src .relay-node-badge {{
-      border-color: #38bdf8;
-      animation: pulse-src-glow 1.4s infinite alternate ease-in-out;
-    }}
-    .relay-node-dst .relay-node-badge {{
-      border-color: rgba(255, 255, 255, 0.2);
-    }}
-    .relay-node-dst.active .relay-node-badge {{
-      border-color: #34d399;
-      background: rgba(16, 185, 129, 0.2);
-      box-shadow: 0 0 20px rgba(52, 211, 153, 0.7);
-      transform: scale(1.1);
-    }}
-    .relay-node-name {{
-      font-weight: 700;
-      font-size: 0.8125rem;
-      color: #fff;
-      margin-top: 0.4rem;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      max-width: 100%;
-    }}
-    .relay-node-sub {{
-      font-size: 0.6875rem;
-      color: var(--text-muted);
-      margin-top: 2px;
-    }}
-    .relay-beam-wrapper {{
-      flex: 1;
-      margin: 0 0.8rem;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      position: relative;
-    }}
-    .relay-beam-track {{
-      width: 100%;
-      height: 6px;
-      background: rgba(255, 255, 255, 0.08);
-      border-radius: 3px;
-      position: relative;
-      overflow: visible;
-    }}
-    .relay-beam-progress {{
-      position: absolute;
-      left: 0;
-      top: 0;
-      height: 100%;
-      width: 0%;
-      background: linear-gradient(90deg, #38bdf8, #818cf8, #34d399);
-      border-radius: 3px;
-      box-shadow: 0 0 12px rgba(56, 189, 248, 0.8);
-      transition: width 0.3s ease;
-    }}
-    .relay-beam-spark {{
-      position: absolute;
-      top: -11px;
-      left: 0%;
-      transform: translateX(-50%);
-      font-size: 1.15rem;
-      transition: left 0.3s ease;
-      filter: drop-shadow(0 0 6px #fef08a);
-      animation: spark-wobble 0.7s infinite alternate ease-in-out;
-    }}
-    .relay-beam-msg {{
-      font-size: 0.72rem;
-      color: #cbd5e1;
-      margin-top: 0.65rem;
-      font-weight: 500;
-      text-align: center;
-      min-height: 1.1rem;
-    }}
-    @keyframes pulse-src-glow {{
-      from {{ box-shadow: 0 0 8px rgba(56, 189, 248, 0.2); }}
-      to {{ box-shadow: 0 0 20px rgba(56, 189, 248, 0.6); }}
-    }}
-    @keyframes spark-wobble {{
-      from {{ transform: translateX(-50%) rotate(-6deg) scale(0.95); }}
-      to {{ transform: translateX(-50%) rotate(6deg) scale(1.1); }}
-    }}
-
-    /* Switch Toggle */
-    .switch {{
-      position: relative;
-      display: inline-block;
-      width: 44px;
-      height: 24px;
-    }}
-    .switch input {{
       opacity: 0;
-      width: 0;
-      height: 0;
-    }}
-    .toggle-slider {{
-      position: absolute;
-      cursor: pointer;
-      top: 0;
-      left: 0;
-      right: 0;
-      bottom: 0;
-      background-color: #334155;
-      transition: .3s;
-      border-radius: 24px;
-    }}
-    .toggle-slider:before {{
-      position: absolute;
-      content: "";
-      height: 18px;
-      width: 18px;
-      left: 3px;
-      bottom: 3px;
-      background-color: white;
-      transition: .3s;
-      border-radius: 50%;
-    }}
-    input:checked + .toggle-slider {{
-      background-color: var(--accent-green);
-    }}
-    input:checked + .toggle-slider:before {{
-      transform: translateX(20px);
-    }}
+      background: radial-gradient(260px circle at var(--mx, 50%) var(--my, 0%), var(--glass-sheen), transparent 70%);
+      transition: opacity 220ms var(--ease-out);
+    }
 
-    /* Modal Large */
-    .modal-card.modal-lg {{
-      max-width: 840px;
-      max-height: 88vh;
-      overflow-y: auto;
-    }}
+    .dock-edge-mask {
+      position: fixed;
+      top: 0; left: 0; right: 0; height: 68px;
+      pointer-events: none; z-index: 35;
+      background: linear-gradient(180deg, var(--bg-canvas) 0%, transparent 100%);
+      opacity: 0.72;
+    }
 
-    /* Policy Guide Flow */
-    .policy-flow {{
-      display: flex;
-      flex-direction: column;
-      gap: 0.85rem;
-      margin-top: 1rem;
-    }}
-    .policy-card {{
-      background: rgba(255, 255, 255, 0.03);
-      border: 1px solid rgba(255, 255, 255, 0.08);
-      border-radius: 12px;
-      padding: 1.1rem 1.25rem;
+    /* Floating Liquid Glass Top Dock */
+    .topbar-wrap {
+      position: sticky; top: 10px; z-index: 40;
+      padding: 0 20px; max-width: 1440px; margin: 10px auto 0;
+    }
+
+    .topbar-dock {
+      min-height: 48px;
+      padding: 6px 10px 6px 14px;
+      border-radius: var(--radius-dock);
+      background: var(--glass-dock-bg);
+      backdrop-filter: blur(28px) saturate(180%);
+      -webkit-backdrop-filter: blur(28px) saturate(180%);
+      border: 1px solid var(--glass-border);
+      box-shadow: var(--glass-rim), var(--glass-dock-shadow);
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 12px; flex-wrap: wrap;
+    }
+
+    .topbar-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    .topbar-right { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+
+    .brand {
+      display: inline-flex; align-items: center; gap: 8px;
+      text-decoration: none; color: var(--text-primary); white-space: nowrap;
+    }
+    .brand-mark {
+      width: 24px; height: 24px; border-radius: 7px;
+      border: 1px solid var(--accent-border);
+      background: var(--accent-soft);
+      box-shadow: var(--glass-rim);
+      display: inline-flex; align-items: center; justify-content: center;
+      color: var(--accent);
+    }
+    .brand-name { font-family: var(--font-mono); font-size: 13px; font-weight: 700; letter-spacing: -0.02em; }
+    .brand-sub { font-size: 11px; color: var(--text-muted); white-space: nowrap; }
+
+    /* Spring Jelly Glass Segmented Sliders */
+    .spring-slider {
       position: relative;
-      transition: all 0.2s ease;
-    }}
-    .policy-card:hover {{
-      border-color: rgba(56, 189, 248, 0.35);
-      background: rgba(255, 255, 255, 0.05);
-    }}
-    .policy-card-header {{
-      display: flex;
-      align-items: center;
-      gap: 0.75rem;
-      margin-bottom: 0.5rem;
-    }}
-    .policy-badge {{
-      font-size: 0.6875rem;
-      font-weight: 800;
-      padding: 0.2rem 0.55rem;
-      border-radius: 6px;
-      letter-spacing: 0.05em;
-      text-transform: uppercase;
-    }}
-    .badge-p1 {{ background: rgba(56, 189, 248, 0.2); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.3); }}
-    .badge-p2 {{ background: rgba(168, 85, 247, 0.2); color: #c084fc; border: 1px solid rgba(168, 85, 247, 0.3); }}
-    .badge-p3 {{ background: rgba(16, 185, 129, 0.2); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.3); }}
-    .badge-p4 {{ background: rgba(245, 158, 11, 0.2); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.3); }}
-    .badge-p5 {{ background: rgba(244, 63, 94, 0.2); color: #fb7185; border: 1px solid rgba(244, 63, 94, 0.3); }}
-    .policy-title {{
-      font-size: 0.9375rem;
-      font-weight: 700;
-      color: #fff;
-    }}
-    .policy-desc {{
-      font-size: 0.8125rem;
-      color: #cbd5e1;
-      line-height: 1.6;
-    }}
-    .policy-desc ul {{
-      margin-left: 1.25rem;
-      margin-top: 0.4rem;
-    }}
-    .policy-desc li {{
-      margin-bottom: 0.3rem;
-    }}
-    .policy-arrow {{
-      text-align: center;
-      color: var(--accent-blue);
-      font-size: 1.25rem;
-      line-height: 1;
-      opacity: 0.7;
-    }}
+      display: inline-flex; align-items: center;
+      padding: 2.5px; border-radius: var(--radius-pill);
+      background: var(--glass-well-bg);
+      border: 1px solid var(--glass-border-subtle);
+      box-shadow: inset 0 1px 2px light-dark(rgba(9, 10, 14, 0.06), rgba(0, 0, 0, 0.35));
+      user-select: none; -webkit-user-select: none;
+      touch-action: none; cursor: grab;
+      max-width: 100%; overflow-x: auto; scrollbar-width: none;
+    }
+    .spring-slider::-webkit-scrollbar { display: none; }
+    .spring-slider.dragging { cursor: grabbing; }
+    .spring-slider .glass-thumb {
+      position: absolute; top: 2.5px; bottom: 2.5px; left: 0;
+      border-radius: var(--radius-pill);
+      background: var(--glass-thumb-bg);
+      border: 1px solid var(--glass-thumb-border);
+      box-shadow: var(--glass-thumb-shadow);
+      pointer-events: none; transform-origin: center center;
+      will-change: transform, width; z-index: 0;
+    }
+    .spring-slider .seg-opt {
+      appearance: none; position: relative; z-index: 1;
+      border: none; background: transparent;
+      color: var(--text-secondary);
+      font-family: var(--font-sans); font-size: 11px; font-weight: 500;
+      padding: 3px 9px; border-radius: var(--radius-pill);
+      cursor: pointer; white-space: nowrap;
+      transition: color 160ms var(--ease-out); line-height: 1.3;
+    }
+    .spring-slider .seg-opt.active { color: var(--text-primary); font-weight: 600; }
+    .spring-slider.slider-block { display: grid; width: 100%; }
+    .spring-slider.slider-block .seg-opt { justify-content: center; text-align: center; padding: 5px 8px; font-size: 12px; }
+
+    /* Live Pill */
+    .live-pill {
+      display: inline-flex; align-items: center; gap: 6px;
+      height: 29px; padding: 0 10px; border-radius: var(--radius-pill);
+      border: 1px solid var(--status-green-border);
+      background: var(--status-green-bg);
+      color: var(--status-green);
+      font-size: 11.5px; font-weight: 500; cursor: pointer; white-space: nowrap;
+      transition: transform 280ms var(--spring-jelly), border-color 160ms ease, color 160ms ease, background-color 160ms ease;
+    }
+    .live-pill:active { transform: scale(0.95); transition-duration: 90ms; transition-timing-function: var(--ease-out); }
+    .live-dot { width: 6.5px; height: 6.5px; border-radius: 50%; background-color: var(--status-green); animation: live-breathe 2.4s ease-in-out infinite; }
+    .live-pill.paused { border-color: var(--glass-border); background: var(--glass-well-bg); color: var(--text-secondary); }
+    .live-pill.paused .live-dot { background-color: var(--text-muted); animation: none; }
+    .live-timer { font-size: 11px; opacity: 0.85; }
+    @keyframes live-breathe { 0%, 100% { opacity: 1; } 50% { opacity: 0.36; } }
+
+    .icon-group {
+      display: inline-flex; align-items: center; padding: 2px;
+      border: 1px solid var(--glass-border); border-radius: var(--radius-pill);
+      background: var(--glass-well-bg); gap: 1px;
+    }
+
+    .btn {
+      appearance: none; display: inline-flex; align-items: center; justify-content: center;
+      gap: 5px; height: 29px; padding: 0 11px; border-radius: var(--radius-pill);
+      border: 1px solid var(--glass-border); background: var(--glass-well-bg);
+      color: var(--text-primary); font-family: var(--font-sans); font-size: 12px; font-weight: 500;
+      cursor: pointer; white-space: nowrap;
+      transition: transform 320ms var(--spring-jelly), background-color 160ms ease, border-color 160ms ease, color 160ms ease;
+    }
+    .btn:active { transform: scale(0.94); transition-duration: 90ms; transition-timing-function: var(--ease-out); }
+    .btn-icon {
+      appearance: none; display: inline-flex; align-items: center; justify-content: center;
+      height: 25px; min-width: 25px; padding: 0 7px; border: none; border-radius: var(--radius-pill);
+      background: transparent; color: var(--text-secondary);
+      font-family: var(--font-sans); font-size: 10.5px; font-weight: 600; cursor: pointer;
+      transition: transform 300ms var(--spring-jelly), background-color 150ms ease, color 150ms ease;
+    }
+    .btn-icon:active { transform: scale(0.92); transition-duration: 85ms; transition-timing-function: var(--ease-out); }
+    .btn-icon.active, .btn-icon.btn-active-mask { background: var(--accent-soft); color: var(--accent); }
+    .btn-theme { height: 29px; width: 29px; padding: 0; border: 1px solid var(--glass-border); border-radius: var(--radius-pill); background: var(--glass-well-bg); color: var(--text-secondary); }
+    .btn-primary {
+      background: var(--btn-primary-bg); color: var(--btn-primary-fg);
+      border-color: transparent; font-weight: 600;
+      box-shadow: 0 2px 10px light-dark(rgba(36, 30, 24, 0.20), rgba(91, 180, 229, 0.22));
+    }
+    .btn-sm { height: 24px; padding: 0 9px; font-size: 11px; }
+    .btn-relay-compact { height: 22px; padding: 0 8px; font-size: 10.5px; }
+    .btn[disabled], .btn.disabled, .btn-relay-quick.disabled { opacity: 0.38; cursor: not-allowed; transform: none; pointer-events: none; }
+
+    .btn-relay-quick {
+      appearance: none; display: inline-flex; align-items: center; gap: 4px;
+      height: 22px; padding: 0 9px; border-radius: var(--radius-pill);
+      border: 1px solid var(--status-amber-border);
+      background: var(--status-amber-bg); color: var(--status-amber);
+      font-family: var(--font-sans); font-size: 10.5px; font-weight: 600;
+      cursor: pointer; white-space: nowrap;
+      transition: transform 280ms var(--spring-jelly), border-color 150ms ease, background-color 150ms ease;
+    }
+    .btn-relay-quick:active:not(.disabled) { transform: scale(0.94); transition-duration: 90ms; }
+
+    .btn:focus-visible, .btn-icon:focus-visible, .seg-opt:focus-visible, .live-pill:focus-visible, .switch-btn:focus-visible, .kpi-link:focus-visible, .btn-relay-quick:focus-visible {
+      outline: 2px solid var(--accent); outline-offset: 2px;
+    }
+
+    /* Main Container */
+    .main-container {
+      max-width: 1440px; margin: 0 auto;
+      padding: 12px 20px 36px;
+      display: flex; flex-direction: column; gap: 10px;
+      position: relative; z-index: 1;
+    }
+
+    /* KPI Telemetry Strip */
+    .telemetry-strip { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); border-radius: var(--radius-lg); overflow: hidden; }
+    .kpi-cell { padding: 10px 15px; display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+    .kpi-cell + .kpi-cell { border-left: 1px solid var(--glass-border-subtle); }
+    .kpi-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+    .kpi-label { font-size: 11px; font-weight: 500; color: var(--text-secondary); white-space: nowrap; }
+    .kpi-value-row { display: flex; align-items: baseline; gap: 5px; }
+    .kpi-value { font-size: 20px; font-weight: 700; letter-spacing: -0.025em; line-height: 1.15; color: var(--text-primary); }
+    .kpi-unit { font-size: 10.5px; font-weight: 500; color: var(--text-muted); }
+    .kpi-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; font-size: 11px; color: var(--text-secondary); }
+    .kpi-meta-item { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+    .kpi-link {
+      appearance: none; border: none; background: transparent; padding: 0;
+      color: var(--accent); font: inherit; font-weight: 600;
+      text-decoration: underline; text-decoration-color: var(--accent-border);
+      text-underline-offset: 2px; cursor: pointer;
+    }
+
+    .dot-inline { width: 5.5px; height: 5.5px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
+    .dot-green { background-color: var(--status-green); }
+    .dot-amber { background-color: var(--status-amber); }
+    .dot-red { background-color: var(--status-red); }
+    .dot-muted { background-color: var(--text-muted); }
+
+    /* Remote Peers Strip */
+    .peers-bar {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 10px; padding: 6px 12px; border-radius: var(--radius-md); flex-wrap: wrap;
+    }
+    .peers-left { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+    .peers-label { font-size: 11px; font-weight: 600; color: var(--accent); display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+    .peer-pill {
+      display: inline-flex; align-items: center; gap: 5px;
+      height: 22px; padding: 0 8px; border-radius: var(--radius-pill);
+      border: 1px solid var(--glass-border-subtle); background: var(--glass-well-bg);
+      font-size: 10.5px; color: var(--text-primary); white-space: nowrap;
+    }
+    .peer-pill.online { border-color: var(--status-green-border); }
+    .peer-pill.offline { color: var(--text-muted); }
+    .peer-meta { color: var(--text-muted); font-size: 10px; }
+
+    .section-title { font-size: 13px; font-weight: 600; color: var(--text-primary); letter-spacing: -0.01em; }
+    .section-sub { font-size: 11px; color: var(--text-secondary); }
+
+    /* High-Density 4-up Concentric Dual Semi-Arc Glass Cards */
+    .accounts-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 9px; }
+
+    .account-card {
+      border-radius: var(--radius-lg);
+      display: flex; flex-direction: column;
+      min-width: 0; overflow: hidden;
+      transition: border-color 200ms var(--ease-out), background-color 200ms var(--ease-out);
+    }
+    .account-card.card-ultra { border-color: var(--tier-ultra-border); }
+    .account-card.state-exhausted, .account-card.card-exhausted { border-color: var(--status-red-border); }
+    .account-card.state-warning { border-color: var(--status-amber-border); }
+
+    .acc-head {
+      padding: 8px 11px; display: flex; align-items: center; justify-content: space-between;
+      gap: 7px; border-bottom: 1px solid var(--glass-border-subtle); min-width: 0;
+    }
+    .acc-identity { display: flex; align-items: center; gap: 7px; min-width: 0; flex: 1; }
+    .acc-index {
+      width: 21px; height: 21px; border-radius: 6px;
+      background: var(--accent-soft); border: 1px solid var(--accent-border);
+      display: flex; align-items: center; justify-content: center;
+      font-family: var(--font-mono); font-size: 10px; font-weight: 700;
+      color: var(--accent); flex-shrink: 0;
+    }
+    .acc-name-wrap { min-width: 0; flex: 1; }
+    .acc-name-line { display: flex; align-items: center; gap: 5px; min-width: 0; }
+    .acc-name { font-size: 12.5px; font-weight: 600; color: var(--text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .acc-email { font-family: var(--font-mono); font-size: 9.8px; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.2; }
+
+    .tier-badge, .tag, .status-tag {
+      display: inline-flex; align-items: center; gap: 3px;
+      height: 18px; padding: 0 6px; border-radius: var(--radius-pill);
+      border: 1px solid var(--glass-border); background: var(--glass-well-bg);
+      color: var(--text-secondary); font-family: var(--font-mono);
+      font-size: 9.5px; font-weight: 600; letter-spacing: 0.015em;
+      white-space: nowrap; flex-shrink: 0;
+    }
+    .tier-ultra-20x, .tier-ultra-5x, .tag-ultra { color: var(--tier-ultra-fg); background: var(--tier-ultra-bg); border-color: var(--tier-ultra-border); }
+    .tier-pro, .tag-pro { color: var(--tier-pro-fg); background: var(--tier-pro-bg); border-color: var(--tier-pro-border); }
+    .tier-jio, .tag-jio { color: var(--tier-jio-fg); background: var(--tier-jio-bg); border-color: var(--tier-jio-border); }
+    .tier-free { color: var(--text-secondary); background: var(--glass-well-bg); border-color: var(--glass-border); }
+    .tag-green, .status-ready { color: var(--status-green); background: var(--status-green-bg); border-color: var(--status-green-border); font-family: var(--font-sans); }
+    .tag-amber, .status-warning { color: var(--status-amber); background: var(--status-amber-bg); border-color: var(--status-amber-border); font-family: var(--font-sans); }
+    .tag-red, .status-exhausted { color: var(--status-red); background: var(--status-red-bg); border-color: var(--status-red-border); font-family: var(--font-sans); }
+
+    .acc-status-row {
+      padding: 4px 11px 0;
+      display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+    }
+
+    /* Concentric Dual 210° Semi-Arcs */
+    .dual-gauges {
+      display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+      padding: 7px 8px 6px; gap: 4px; flex: 1; position: relative;
+    }
+    .gauge-pool {
+      display: flex; flex-direction: column; align-items: center;
+      min-width: 0; padding: 2px 4px; border-radius: var(--radius-sm);
+      position: relative; cursor: default; transition: background-color 150ms ease;
+    }
+    .gauge-pool + .gauge-pool::before {
+      content: ""; position: absolute; left: -2.5px; top: 14%; bottom: 14%; width: 1px;
+      background: linear-gradient(180deg, transparent, var(--glass-border-subtle) 22%, var(--glass-border-subtle) 78%, transparent);
+    }
+    .gauge-pool.is-empty { opacity: 0.48; }
+
+    .gauge-visual { position: relative; width: 108px; height: 67px; max-width: 100%; display: flex; align-items: center; justify-content: center; }
+    .gauge-svg { width: 100%; height: 100%; overflow: visible; }
+    .gauge-track-outer { fill: none; stroke: var(--track-bg); stroke-width: 5.2; stroke-linecap: round; }
+    .arc-outer { fill: none; stroke-width: 5.2; stroke-linecap: round; transition: stroke-dashoffset 460ms var(--spring-fluid), stroke 220ms ease, opacity 160ms ease; }
+    .gauge-track-inner { fill: none; stroke: var(--track-bg); stroke-width: 3.6; stroke-linecap: round; opacity: 0.85; }
+    .arc-inner { fill: none; stroke-width: 3.6; stroke-linecap: round; transition: stroke-dashoffset 460ms var(--spring-fluid), stroke 220ms ease, opacity 160ms ease; }
+    .arc-buffer-tick { stroke: var(--tick-color); stroke-width: 1.5; stroke-linecap: round; opacity: 0.72; }
+
+    .gauge-center {
+      position: absolute; left: 50%; top: 67%; transform: translate(-50%, -50%);
+      display: flex; flex-direction: column; align-items: center;
+      pointer-events: none; width: 100%; gap: 1.5px;
+    }
+    .gauge-val { font-family: var(--font-mono); font-size: 15.5px; font-weight: 700; line-height: 1; color: var(--text-primary); font-variant-numeric: tabular-nums; letter-spacing: -0.02em; }
+    .gauge-val.val-red { color: var(--status-red); }
+    .gauge-val.val-amber { color: var(--status-amber); }
+    .gauge-val.val-muted { color: var(--text-muted); font-weight: 500; }
+    .gauge-unit { font-size: 9px; font-weight: 500; opacity: 0.7; margin-left: 0.5px; }
+    .gauge-sub { font-family: var(--font-mono); font-size: 9.5px; font-weight: 500; color: var(--text-muted); line-height: 1.05; white-space: nowrap; font-variant-numeric: tabular-nums; }
+    .gauge-sub.text-red { color: var(--status-red); }
+    .gauge-sub.text-amber { color: var(--status-amber); }
+
+    .pool-meta-line { margin-top: 2px; display: inline-flex; align-items: center; justify-content: center; gap: 4px; max-width: 100%; line-height: 1.15; white-space: nowrap; overflow: hidden; }
+    .pool-dot { width: 5.5px; height: 5.5px; border-radius: 50%; flex-shrink: 0; }
+    .pool-name { font-size: 10.5px; font-weight: 600; color: var(--text-primary); }
+    .pool-sep { color: var(--text-muted); opacity: 0.5; font-size: 9.5px; }
+    .pool-cd { font-family: var(--font-mono); font-size: 9.8px; color: var(--text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+    .pool-cd.text-red { color: var(--status-red); }
+    .pool-cd.text-amber { color: var(--status-amber); }
+
+    /* Compact Local Telemetry Row */
+    .acc-stats-strip {
+      padding: 5px 11px;
+      border-top: 1px solid var(--glass-border-subtle);
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 6px; font-size: 10px; color: var(--text-muted);
+      font-family: var(--font-mono); font-variant-numeric: tabular-nums;
+      white-space: nowrap; overflow: hidden;
+    }
+    .acc-stats-strip strong { color: var(--text-primary); font-weight: 600; }
+    .argon-chip {
+      font-size: 9.5px; font-weight: 600; padding: 0.5px 5px;
+      border-radius: 4px;
+      color: var(--tier-pro-fg); background: var(--tier-pro-bg); border: 1px solid var(--tier-pro-border);
+    }
+
+    .cooldown-strip {
+      padding: 5px 11px;
+      border-top: 1px dashed var(--status-amber-border);
+      background: var(--status-amber-bg);
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 6px; flex-wrap: wrap;
+      font-size: 10.5px; color: var(--status-amber);
+    }
+
+    /* Compact Card Footer */
+    .acc-foot {
+      padding: 6px 11px;
+      border-top: 1px solid var(--glass-border-subtle);
+      background: var(--bg-elevated);
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 7px; min-width: 0;
+    }
+    .acc-runtime { display: inline-flex; align-items: center; gap: 5px; min-width: 0; font-family: var(--font-mono); font-size: 10px; color: var(--text-secondary); white-space: nowrap; }
+    .alias-code { font-family: var(--font-mono); font-size: 9.8px; color: var(--accent); padding: 1px 5px; border-radius: 5px; border: 1px solid var(--accent-border); background: var(--accent-soft); white-space: nowrap; }
+    .inline-spark { display: inline-flex; align-items: center; gap: 5px; margin-left: auto; margin-right: 2px; min-width: 0; }
+    .spark-bars-mini { display: flex; align-items: flex-end; gap: 2px; height: 14px; width: 38px; flex-shrink: 0; }
+    .spark-mini-col { flex: 1; height: 100%; display: flex; align-items: flex-end; cursor: default; }
+    .spark-mini-bar { width: 100%; min-height: 2px; border-radius: 1.5px 1.5px 0 0; background-color: light-dark(rgba(184, 106, 31, 0.28), rgba(91, 180, 229, 0.30)); transition: background-color 140ms ease; }
+    .spark-mini-col.today .spark-mini-bar { background-color: var(--pool-gemini); }
+    .spark-total { font-family: var(--font-mono); font-size: 10px; color: var(--text-secondary); white-space: nowrap; }
+
+    /* Glass Panels (Analytics & Table) */
+    .panel { border-radius: var(--radius-lg); overflow: hidden; }
+    .panel-topbar {
+      padding: 9px 14px; border-bottom: 1px solid var(--glass-border-subtle);
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 10px; flex-wrap: wrap;
+    }
+    .analytics-split { display: grid; grid-template-columns: minmax(0, 0.90fr) minmax(0, 1.10fr); }
+    .analytics-pane { padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+    .analytics-pane + .analytics-pane { border-left: 1px solid var(--glass-border-subtle); }
+    .pane-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+    .pane-title { font-size: 12.5px; font-weight: 600; color: var(--text-primary); }
+    .controls-cluster { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+
+    /* Heatmap */
+    .heatmap-scroll { overflow-x: auto; min-height: 146px; display: flex; align-items: center; padding: 2px; }
+    .heatmap-grid { display: inline-flex; gap: 7px; align-items: flex-start; }
+    .heatmap-day-labels { display: grid; grid-template-rows: repeat(7, 13.5px); gap: 3.5px; font-size: 9.5px; color: var(--text-muted); line-height: 13.5px; text-align: right; padding-top: 1px; }
+    .heatmap-weeks { display: flex; gap: 3.5px; }
+    .heatmap-col { display: grid; grid-template-rows: repeat(7, 13.5px); gap: 3.5px; }
+    .hm-cell {
+      width: 13.5px; height: 13.5px; border-radius: 3.5px;
+      background-color: var(--hm-0);
+      border: 1px solid light-dark(rgba(10, 12, 18, 0.03), rgba(255, 255, 255, 0.025));
+      cursor: pointer; transition: transform 220ms var(--spring-jelly);
+    }
+    .hm-cell.lvl-1 { background-color: var(--hm-1); }
+    .hm-cell.lvl-2 { background-color: var(--hm-2); }
+    .hm-cell.lvl-3 { background-color: var(--hm-3); }
+    .hm-cell.lvl-4 { background-color: var(--hm-4); }
+    .hm-cell.is-today { outline: 1.5px solid var(--accent); outline-offset: 1px; }
+
+    /* Persistent Morphing Spline Chart */
+    .chart-box { min-height: 146px; width: 100%; position: relative; display: flex; align-items: center; }
+    .trend-svg { width: 100%; height: 146px; display: block; overflow: visible; }
+    .trend-series-path { fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; transition: opacity 240ms var(--ease-out); }
+    .trend-area-path { transition: opacity 240ms var(--ease-out); }
+    .trend-hover-dot { transition: opacity 150ms var(--ease-out); }
+
+    .pane-footer {
+      margin-top: auto; padding-top: 9px;
+      border-top: 1px solid var(--glass-border-subtle);
+      display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px;
+      font-size: 11px; color: var(--text-secondary);
+    }
+    .metric-inline { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+    .metric-inline strong { color: var(--text-primary); font-family: var(--font-mono); font-weight: 600; }
+    .metric-highlight strong { color: var(--accent); }
+    .legend-dot { width: 6.5px; height: 6.5px; border-radius: 50%; flex-shrink: 0; }
+
+    /* Tooltip */
+    #floating-tooltip {
+      position: fixed; z-index: 900; display: none; pointer-events: none;
+      background: var(--tooltip-bg);
+      backdrop-filter: blur(22px) saturate(175%); -webkit-backdrop-filter: blur(22px) saturate(175%);
+      border: 1px solid var(--glass-border-strong); border-radius: var(--radius-md);
+      padding: 8px 11px; box-shadow: var(--glass-rim), var(--tooltip-shadow);
+      font-size: 11px; color: var(--text-primary); min-width: 170px; line-height: 1.45;
+      max-width: 300px;
+    }
+    .tt-title { font-family: var(--font-mono); font-weight: 600; color: var(--text-primary); margin-bottom: 3px; border-bottom: 1px solid var(--glass-border-subtle); padding-bottom: 2px; }
+    .tt-section { margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--glass-border-subtle); }
+    .tt-section-label { font-size: 10px; color: var(--text-muted); margin-bottom: 2px; }
+    .tt-row { display: flex; justify-content: space-between; gap: 12px; color: var(--text-secondary); }
+    .tt-row strong { color: var(--text-primary); font-family: var(--font-mono); font-weight: 600; }
+
+    /* Responsive Data Table */
+    .table-wrapper { overflow: auto; max-inline-size: 100%; max-block-size: min(520px, 76vh); container-type: inline-size; }
+    .data-table { width: 100%; border-collapse: separate; border-spacing: 0; text-align: left; font-size: 12px; }
+    .data-table thead { position: sticky; inset-block-start: 0; z-index: 2; }
+    .data-table th {
+      background: var(--bg-solid-fallback); color: var(--text-secondary);
+      font-size: 10.8px; font-weight: 600; padding: 8px 12px;
+      border-bottom: 1px solid var(--glass-border-subtle); white-space: nowrap;
+    }
+    .data-table td, .data-table tbody th { padding: 8.5px 12px; border-bottom: 1px solid var(--glass-border-subtle); color: var(--text-secondary); vertical-align: middle; background: transparent; }
+    .data-table tbody th { position: sticky; inset-inline-start: 0; z-index: 1; font-weight: 500; color: var(--text-primary); white-space: nowrap; background: var(--bg-solid-fallback); }
+    .data-table tbody tr:last-child td, .data-table tbody tr:last-child th { border-bottom: none; }
+    .data-table .num { text-align: right; font-family: var(--font-mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .data-table .num-total { color: var(--text-primary); font-weight: 600; }
+    .data-table .num-cached { color: var(--pool-other); }
+    .data-table .num-think { color: var(--status-amber); }
+    .data-table .num-out { color: var(--status-green); }
+    .session-title { color: var(--text-primary); font-weight: 500; max-width: 380px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .session-id { font-family: var(--font-mono); font-size: 10px; color: var(--text-muted); white-space: nowrap; }
+    .table-expand-row { padding: 8px 14px; border-top: 1px solid var(--glass-border-subtle); background: var(--bg-elevated); display: flex; align-items: center; justify-content: center; }
+
+    @container (width < 680px) {
+      .data-table.convos-table, .data-table.convos-table thead, .data-table.convos-table tbody,
+      .data-table.convos-table tr, .data-table.convos-table th, .data-table.convos-table td { display: block; }
+      .data-table.convos-table thead { display: none; }
+      .data-table.convos-table tr { margin: 8px 10px; border: 1px solid var(--glass-border); border-radius: var(--radius-md); overflow: hidden; background: var(--bg-elevated); }
+      .data-table.convos-table tbody th { position: sticky; inset-block-start: 0; z-index: 2; background: var(--bg-solid-fallback); border-bottom: 1px solid var(--glass-border-subtle); padding: 7px 12px; }
+      .data-table.convos-table td { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 12px; text-align: right; }
+      .data-table.convos-table td::before { color: var(--text-muted); font-family: var(--font-sans); font-size: 11px; font-weight: 500; flex-shrink: 0; }
+      .data-table.convos-table td:nth-child(2) { flex-direction: column; align-items: flex-start; gap: 2px; text-align: left; }
+      .data-table.convos-table td:nth-child(2) > div { width: 100%; min-width: 0; }
+      .data-table.convos-table td:nth-child(2)::before { content: var(--label-2); }
+      .data-table.convos-table td:nth-child(3)::before { content: var(--label-3); }
+      .data-table.convos-table td:nth-child(4)::before { content: var(--label-4); }
+      .data-table.convos-table td:nth-child(5)::before { content: var(--label-5); }
+      .data-table.convos-table td:nth-child(6)::before { content: var(--label-6); }
+      .data-table.convos-table td:nth-child(7)::before { content: var(--label-7); }
+      .data-table.convos-table td:nth-child(8)::before { content: var(--label-8); }
+      .data-table.convos-table td:nth-child(9)::before { content: var(--label-9); }
+      .session-title { max-width: 100%; white-space: normal; line-height: 1.35; }
+      .session-id { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+    }
+
+    /* Jelly Glass Switch */
+    .switch-btn {
+      position: relative; display: inline-flex; align-items: center;
+      width: 38px; height: 21px; border-radius: var(--radius-pill);
+      border: 1px solid var(--glass-border-strong); background: var(--glass-well-bg);
+      cursor: pointer; padding: 0;
+      transition: background-color 220ms var(--ease-out), border-color 220ms var(--ease-out); flex-shrink: 0;
+    }
+    .switch-btn[aria-checked="true"] { background-color: var(--status-green); border-color: var(--status-green); }
+    .switch-thumb { width: 15px; height: 15px; border-radius: var(--radius-pill); background-color: #FFFFFF; transform: translateX(2px); transition: transform 360ms var(--spring-jelly); box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28); }
+    .switch-btn[aria-checked="true"] .switch-thumb { transform: translateX(19px); }
+    .switch-btn:active .switch-thumb { transform: translateX(2px) scaleX(1.22) scaleY(0.88); transition-duration: 90ms; }
+    .switch-btn[aria-checked="true"]:active .switch-thumb { transform: translateX(16px) scaleX(1.22) scaleY(0.88); transition-duration: 90ms; }
+
+    /* Native <dialog> Liquid Glass Overlays */
+    dialog.overlay-dialog {
+      border: none; padding: 0; background: var(--overlay-bg);
+      backdrop-filter: blur(32px) saturate(180%); -webkit-backdrop-filter: blur(32px) saturate(180%);
+      color: var(--text-primary); box-shadow: var(--glass-rim), var(--overlay-shadow);
+      max-width: none; max-height: none; opacity: 0;
+      transition-property: opacity, transform, filter, display, overlay;
+      transition-duration: 300ms; transition-timing-function: var(--spring-fluid);
+      transition-behavior: allow-discrete;
+    }
+    dialog.overlay-dialog::backdrop {
+      background-color: transparent; backdrop-filter: blur(0px); -webkit-backdrop-filter: blur(0px);
+      transition-property: background-color, backdrop-filter, display, overlay;
+      transition-duration: 280ms; transition-timing-function: var(--ease-out);
+      transition-behavior: allow-discrete;
+    }
+    dialog.drawer { inset: 10px 10px 10px auto; margin: 0 0 0 auto; width: min(420px, calc(100vw - 20px)); height: calc(100dvh - 20px); border: 1px solid var(--glass-border-strong); border-radius: 20px; display: none; flex-direction: column; overflow: hidden; }
+    dialog.drawer.drawer-wide { width: min(680px, calc(100vw - 20px)); }
+    dialog.drawer[open] { display: flex; }
+    dialog.modal-centered { margin: auto; width: min(540px, calc(100vw - 24px)); max-height: calc(100dvh - 32px); border: 1px solid var(--glass-border-strong); border-radius: 20px; display: none; flex-direction: column; overflow: hidden; }
+    dialog.modal-centered[open] { display: flex; }
+
+    @media (prefers-reduced-motion: no-preference) {
+      dialog.drawer { transform: translateX(calc(100% + 24px)); filter: blur(4px); }
+      dialog.modal-centered { transform: scale(0.95) translateY(10px); filter: blur(4px); }
+    }
+    :is(dialog.overlay-dialog[open]):where(:not([data-closing])) {
+      opacity: 1;
+      @starting-style { opacity: 0; }
+      @media (prefers-reduced-motion: no-preference) { transform: none; filter: blur(0px); }
+      &::backdrop {
+        background-color: var(--backdrop-bg); backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
+        @starting-style { background-color: transparent; backdrop-filter: blur(0px); -webkit-backdrop-filter: blur(0px); }
+      }
+    }
+    @media (prefers-reduced-motion: no-preference) {
+      dialog.drawer[open]:where(:not([data-closing])) { @starting-style { transform: translateX(calc(100% + 24px)); filter: blur(4px); } }
+      dialog.modal-centered[open]:where(:not([data-closing])) { @starting-style { transform: scale(0.95) translateY(10px); filter: blur(4px); } }
+    }
+
+    .dialog-head { padding: 14px 18px; border-bottom: 1px solid var(--glass-border-subtle); display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-shrink: 0; }
+    .dialog-title { font-size: 14px; font-weight: 600; color: var(--text-primary); display: inline-flex; align-items: center; gap: 8px; }
+    .dialog-body { padding: 16px 18px; overflow-y: auto; flex: 1; display: flex; flex-direction: column; gap: 14px; }
+    .dialog-foot { padding: 12px 18px; border-top: 1px solid var(--glass-border-subtle); background: var(--bg-elevated); display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-shrink: 0; }
+
+    .field-block { display: flex; flex-direction: column; gap: 7px; }
+    .field-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+    .field-label { font-size: 12.5px; font-weight: 600; color: var(--text-primary); }
+    .field-desc { font-size: 11.5px; color: var(--text-secondary); line-height: 1.48; }
+    .range-input { width: 100%; accent-color: var(--accent); cursor: pointer; }
+    .select-input { width: 100%; height: 34px; padding: 0 10px; border-radius: var(--radius-md); border: 1px solid var(--glass-border-strong); background: var(--glass-well-bg); color: var(--text-primary); font-family: var(--font-sans); font-size: 12px; }
+    .divider-line { height: 1px; background: var(--glass-border-subtle); }
+    .save-toast { padding: 8px 12px; border-radius: var(--radius-md); border: 1px solid var(--status-green-border); background: var(--status-green-bg); color: var(--status-green); font-size: 11.5px; font-weight: 500; display: none; align-items: center; gap: 6px; }
+    .save-toast.show { display: flex; }
+
+    .timeline { display: flex; flex-direction: column; position: relative; padding-left: 22px; }
+    .timeline::before { content: ""; position: absolute; left: 7px; top: 8px; bottom: 8px; width: 1px; background: var(--glass-border-strong); }
+    .tl-item { position: relative; padding-bottom: 16px; }
+    .tl-item:last-child { padding-bottom: 0; }
+    .tl-dot { position: absolute; left: -19px; top: 4px; width: 9px; height: 9px; border-radius: 50%; background: var(--bg-solid-fallback); border: 2px solid var(--accent); }
+    .tl-title { font-size: 12.5px; font-weight: 600; color: var(--text-primary); margin-bottom: 3px; }
+    .tl-phase { font-family: var(--font-mono); font-size: 10px; color: var(--accent); margin-right: 6px; }
+    .tl-desc { font-size: 11.5px; color: var(--text-secondary); line-height: 1.5; }
+    .tl-desc code { font-family: var(--font-mono); font-size: 11px; padding: 1px 4px; border-radius: 4px; background: var(--glass-well-bg); color: var(--text-primary); }
+
+    .candidate-list { display: flex; flex-direction: column; gap: 6px; max-height: 220px; overflow-y: auto; }
+    .relay-item {
+      padding: 9px 12px; border-radius: var(--radius-md); border: 1px solid var(--glass-border);
+      background: var(--glass-well-bg); display: flex; align-items: center; justify-content: space-between;
+      gap: 10px; cursor: pointer; transition: transform 280ms var(--spring-jelly), border-color 150ms ease, background-color 150ms ease;
+    }
+    .relay-item:active:not(.disabled) { transform: scale(0.985); transition-duration: 90ms; }
+    .relay-item.selected { border-color: var(--accent); background: var(--accent-soft); }
+    .relay-item.disabled { opacity: 0.46; cursor: not-allowed; }
+    .relay-warning-banner {
+      padding: 9px 12px; border-radius: var(--radius-md);
+      background: var(--status-red-bg); border: 1px solid var(--status-red-border);
+      font-size: 11.5px; color: var(--status-red); line-height: 1.45;
+    }
+
+    /* Relay Handover Beam Progress (Glass-calibrated) */
+    .relay-anim-container {
+      border: 1px solid var(--glass-border); border-radius: var(--radius-md);
+      background: var(--glass-well-bg); padding: 12px; display: none;
+      flex-direction: column; gap: 10px;
+    }
+    .relay-beam-row {
+      display: flex; align-items: center; gap: 10px;
+    }
+    .relay-node {
+      min-width: 82px; text-align: center; padding: 6px 8px;
+      border-radius: var(--radius-sm); border: 1px solid var(--glass-border);
+      background: var(--bg-elevated); font-size: 11px;
+    }
+    .relay-node.active { border-color: var(--status-green-border); background: var(--status-green-bg); color: var(--status-green); }
+    .relay-node-name { font-family: var(--font-mono); font-weight: 600; color: var(--text-primary); }
+    .relay-node-sub { font-size: 9.5px; color: var(--text-muted); }
+    .relay-beam-track {
+      flex: 1; height: 6px; border-radius: var(--radius-pill);
+      background: var(--track-bg); position: relative; overflow: visible;
+    }
+    .relay-beam-progress {
+      height: 100%; width: 0%; border-radius: var(--radius-pill);
+      background: var(--accent);
+      transition: width 420ms var(--spring-fluid), background-color 200ms ease;
+    }
+    .relay-beam-spark {
+      position: absolute; top: 50%; left: 0%;
+      width: 10px; height: 10px; border-radius: 50%;
+      background: var(--accent);
+      transform: translate(-50%, -50%);
+      box-shadow: 0 0 10px var(--accent);
+      transition: left 420ms var(--spring-fluid), background-color 200ms ease;
+    }
+    .relay-beam-msg { font-size: 11px; color: var(--text-secondary); }
+
+    .relay-result-box {
+      display: none; flex-direction: column; gap: 8px;
+      padding: 10px 12px; border-radius: var(--radius-md);
+      border: 1px solid var(--status-green-border); background: var(--status-green-bg);
+      font-size: 11.5px; color: var(--text-primary);
+    }
+    .cmd-box {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 7px 10px; border-radius: var(--radius-sm);
+      border: 1px solid var(--glass-border); background: var(--bg-solid-fallback);
+      font-family: var(--font-mono); font-size: 11px; color: var(--text-primary);
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      .glass-sheen-card:hover::after { opacity: 1; }
+      .btn:hover:not([disabled]):not(.disabled) { background: var(--bg-hover); border-color: var(--glass-border-strong); }
+      .btn-primary:hover:not([disabled]) { background: var(--btn-primary-hover); }
+      .btn-icon:hover:not(.active):not(.btn-active-mask) { background: var(--bg-hover); color: var(--text-primary); }
+      .btn-theme:hover { background: var(--bg-hover); border-color: var(--glass-border-strong); color: var(--text-primary); }
+      .live-pill:hover { border-color: var(--status-green); }
+      .live-pill.paused:hover { border-color: var(--glass-border-strong); color: var(--text-primary); }
+      .account-card:hover { background: var(--glass-card-bg-hover); border-color: var(--glass-border-strong); }
+      .account-card.state-exhausted:hover, .account-card.card-exhausted:hover { border-color: var(--status-red); }
+      .account-card.state-warning:hover { border-color: var(--status-amber); }
+      .gauge-pool:hover:not(.is-empty) { background: var(--bg-elevated); }
+      .spark-mini-col:hover .spark-mini-bar { background-color: var(--accent); }
+      .hm-cell:hover { transform: scale(1.25); }
+      .spring-slider .seg-opt:hover:not(.active) { color: var(--text-primary); }
+      .relay-item:hover:not(.disabled):not(.selected) { border-color: var(--glass-border-strong); }
+      .data-table tbody tr:hover td, .data-table tbody tr:hover th { background: var(--bg-hover); }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      dialog.overlay-dialog, dialog.overlay-dialog::backdrop { transition-duration: 100ms; }
+      .live-dot { animation: none; }
+      .arc-outer, .arc-inner, .relay-beam-progress, .relay-beam-spark, .switch-thumb, .btn, .btn-icon, .live-pill, .hm-cell { transition-duration: 0ms; }
+    }
+
+    @media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+      .glass-surface, .topbar-dock, #floating-tooltip, dialog.overlay-dialog {
+        background: var(--bg-solid-fallback); backdrop-filter: none; -webkit-backdrop-filter: none; border-color: var(--glass-border-strong);
+      }
+      .dock-edge-mask { display: none; }
+    }
+
+    @media (max-width: 1120px) { .accounts-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    @media (max-width: 1024px) {
+      .telemetry-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .kpi-cell:nth-child(3) { border-left: none; }
+      .kpi-cell:nth-child(3), .kpi-cell:nth-child(4) { border-top: 1px solid var(--glass-border-subtle); }
+      .analytics-split { grid-template-columns: 1fr; }
+      .analytics-pane + .analytics-pane { border-left: none; border-top: 1px solid var(--glass-border-subtle); }
+    }
+    @media (max-width: 600px) {
+      .topbar-wrap { padding: 0 10px; top: 6px; margin-top: 6px; }
+      .topbar-dock { padding: 7px 10px; border-radius: 15px; gap: 8px; }
+      .brand-sub { display: none; }
+      .main-container { padding: 10px 10px 28px; }
+      .telemetry-strip { grid-template-columns: 1fr; }
+      .kpi-cell + .kpi-cell { border-left: none; border-top: 1px solid var(--glass-border-subtle); }
+      .accounts-grid { grid-template-columns: 1fr; }
+      .relay-beam-row { flex-direction: column; align-items: stretch; }
+      .relay-beam-track { width: 100%; }
+    }
   </style>
 </head>
 <body>
-  <div class="container">
-    <!-- Tooltip element -->
-    <div id="heatmap-tooltip"></div>
+  <div class="dock-edge-mask" aria-hidden="true"></div>
+  <div id="floating-tooltip" role="tooltip"></div>
 
-    <!-- Header -->
-    <header>
-      <div class="logo-area">
-        <div class="logo-badge">
-          <svg viewBox="0 0 24 24">
-            <path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5"/>
-          </svg>
-        </div>
-        <div class="brand-info">
-          <div class="brand-row">
-            <span class="brand-name mono">agy-multi</span>
-            <span class="brand-sep">/</span>
-            <h1 class="brand-title" id="dash-title">多账号监控看板</h1>
-          </div>
-          <p class="subtitle" id="dash-subtitle">Google AI Pro 多环境并发隔离 • 配额智能接管与 Token 分析</p>
-        </div>
+  <!-- Floating Liquid Glass Top Dock -->
+  <div class="topbar-wrap">
+    <header class="topbar-dock">
+      <div class="topbar-left">
+        <a href="#top" class="brand" aria-label="agy-multi">
+          <span class="brand-mark" aria-hidden="true">
+            <svg class="icon icon-sm" viewBox="0 0 24 24">
+              <path d="M12 3L3 8l9 5 9-5-9-5z"/>
+              <path d="M3 13l9 5 9-5"/>
+              <path d="M3 17.5l9 5 9-5"/>
+            </svg>
+          </span>
+          <span class="brand-name">agy-multi</span>
+          <span class="brand-sub" id="dash-title">多账号监控看板</span>
+        </a>
       </div>
-      <div class="header-actions">
-        <div class="badge-live" id="live-badge" title="Click to pause/resume auto-refresh" onclick="toggleAutoRefresh()" style="cursor:pointer;user-select:none">
-          <span class="dot"></span>
-          <span id="txt-live">实时监控中</span>
-          <span id="txt-refresh-timer" class="mono" style="font-size:0.6875rem;opacity:0.8;margin-left:2px">(60s)</span>
+
+      <div class="topbar-right">
+        <button class="live-pill" id="live-pill" type="button" onclick="toggleAutoRefresh()">
+          <span class="live-dot" aria-hidden="true"></span>
+          <span id="txt-live"></span>
+          <span class="live-timer mono" id="txt-refresh-timer">(60s)</span>
+        </button>
+
+        <button class="btn btn-theme" id="theme-toggle-btn" type="button" onclick="toggleTheme()">
+          <svg class="icon theme-icon-light" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+          </svg>
+          <svg class="icon theme-icon-dark" viewBox="0 0 24 24" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"/>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+          </svg>
+        </button>
+
+        <div class="icon-group" role="group" aria-label="Utilities">
+          <button class="btn-icon" id="accounts-btn" type="button" onclick="openAccountsDrawer()">
+            <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/>
+              <circle cx="9" cy="7" r="4"/>
+              <path d="M22 21v-2a4 4 0 0 0-3-3.87"/>
+              <path d="M16 3.13a4 4 0 0 1 0 7.75"/>
+            </svg>
+          </button>
+          <button class="btn-icon" id="mask-email-btn" type="button" onclick="toggleEmailMask()">
+            <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"/>
+              <circle cx="12" cy="12" r="3"/>
+            </svg>
+          </button>
+          <button class="btn-icon" id="lang-btn" type="button" onclick="toggleLang()">
+            <span id="lang-btn-text" class="mono">EN</span>
+          </button>
+          <button class="btn-icon" id="policy-btn" type="button" onclick="openPolicyModal()">
+            <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/>
+              <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/>
+            </svg>
+          </button>
+          <button class="btn-icon" id="export-btn" type="button" onclick="exportData()">
+            <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+              <polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>
+            </svg>
+          </button>
+          <button class="btn-icon" id="refresh-btn" type="button" onclick="manualRefresh()">
+            <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/>
+            </svg>
+          </button>
         </div>
-        <button class="btn" id="lang-btn" onclick="toggleLang()" style="display:inline-flex;align-items:center;gap:6px">
-          <span>🌐</span>
-          <span id="lang-btn-text">English</span>
-        </button>
-        <button class="btn" id="mask-email-btn" onclick="toggleEmailMask()" style="display:inline-flex;align-items:center;gap:6px">
-          <span id="mask-email-icon">🙈</span>
-          <span id="txt-mask-email">邮箱打码</span>
-        </button>
-        <button class="btn" id="accounts-view-btn" onclick="toggleAccountAdmin()" style="display:inline-flex;align-items:center;gap:6px">
-          <span>☰</span>
-          <span id="txt-accounts-btn">账号清单</span>
-        </button>
-        <button class="btn" onclick="openPolicyModal()" style="display:inline-flex;align-items:center;gap:6px">
-          <span>📖</span>
-          <span id="txt-policy-btn">接管策略</span>
-        </button>
-        <button class="btn" onclick="openConfigModal()" style="display:inline-flex;align-items:center;gap:6px">
-          <span>⚙️</span>
-          <span id="txt-config-btn">接管设置</span>
-        </button>
-        <button class="btn" onclick="location.reload()">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"/>
+
+        <button class="btn btn-primary" id="config-btn" type="button" onclick="openConfigModal()">
+          <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true">
+            <line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/>
+            <line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/>
+            <line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/>
+            <line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/>
           </svg>
-          <span id="txt-refresh">刷新</span>
-        </button>
-        <button class="btn" onclick="exportData()">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/>
-          </svg>
-          <span id="txt-export">导出 JSON</span>
+          <span id="txt-config-btn"></span>
         </button>
       </div>
     </header>
-
-    <!-- Global Ribbon -->
-    <div class="ribbon">
-      <div class="stat-card">
-        <div class="stat-label" id="lbl-stat-accounts">总监控账号状态</div>
-        <div class="stat-value" id="total-accounts">4 <span class="stat-unit" id="unit-profiles">个 Profile</span></div>
-        <div class="stat-sub stat-sub-grid">
-          <span><span id="lbl-ready">满额就绪:</span> <strong style="color:var(--accent-green)" id="usable-count">0</strong></span>
-          <span><span id="lbl-exhausted">周额耗尽:</span> <strong style="color:var(--accent-rose)" id="exhausted-count">0</strong></span>
-          <span><span id="lbl-buffer">保底余量:</span> <strong style="color:var(--accent-cyan);cursor:pointer;" id="buffer-pct" onclick="openConfigModal()" title="点击修改保底余量">0%</strong></span>
-          <span><span id="lbl-auto-relay-stat">自动接管:</span> <strong style="color:var(--accent-green);cursor:pointer;" id="auto-relay-stat" onclick="openConfigModal()" title="点击切换接管设置">开启</strong></span>
-        </div>
-      </div>
-      <div class="stat-card">
-        <div class="stat-label" id="lbl-stat-5h">近 5 小时全账号消耗</div>
-        <div class="stat-value" id="total-5h-tokens">-- <span class="stat-unit">Tokens</span></div>
-        <div class="stat-sub">
-          <span><span id="lbl-5h-reqs">总请求:</span> <strong id="total-5h-reqs">--</strong> <span class="unit-times">次</span></span>
-          <span><span id="lbl-5h-thinking">思维:</span> <strong id="total-5h-thinking">--</strong></span>
-        </div>
-      </div>
-      <div class="stat-card">
-        <div class="stat-label" id="lbl-stat-7d">近 7 天全账号消耗</div>
-        <div class="stat-value" id="total-7d-tokens">-- <span class="stat-unit">Tokens</span></div>
-        <div class="stat-sub">
-          <span><span id="lbl-7d-reqs">总请求:</span> <strong id="total-7d-reqs">--</strong> <span class="unit-times">次</span></span>
-          <span><span id="lbl-7d-window-desc">统计窗口:</span> <strong style="color:var(--accent-cyan)" id="lbl-7d-window">7天持续滑动</strong></span>
-        </div>
-      </div>
-      <div class="stat-card">
-        <div class="stat-label" id="lbl-stat-all">全周期总请求与 Token</div>
-        <div class="stat-value" id="total-all-tokens">-- <span class="stat-unit">Tokens</span></div>
-        <div class="stat-sub">
-          <span><span id="lbl-all-reqs">总模型调用:</span> <strong id="total-all-reqs">--</strong> <span class="unit-times">次</span></span>
-          <span><span id="lbl-all-updated">更新时间:</span> <span id="gen-time">--</span></span>
-        </div>
-      </div>
-    </div>
-
-    <div id="account-admin" class="table-card" style="display:none;margin-bottom:1.25rem">
-      <div class="section-title" style="margin-bottom:0.75rem">
-        <span id="txt-accounts-title">账号清单</span>
-        <span id="txt-accounts-hint" style="font-size:0.75rem;font-weight:500;color:var(--text-muted)"></span>
-      </div>
-      <table>
-        <thead>
-          <tr>
-            <th id="th-admin-acc">账号</th>
-            <th id="th-admin-email">邮箱</th>
-            <th id="th-admin-tier">订阅档</th>
-            <th id="th-admin-login">登录</th>
-            <th id="th-admin-region">地区</th>
-            <th id="th-admin-board">额度看板</th>
-          </tr>
-        </thead>
-        <tbody id="account-admin-body"></tbody>
-      </table>
-    </div>
-
-    <div id="quota-view">
-    <!-- Accounts Grid -->
-    <div class="accounts-grid" id="accounts-container">
-      <!-- Injected by JavaScript -->
-    </div>
-
-    <!-- Activity Heatmap & Trend Chart Section -->
-    <div class="activity-section">
-      <div class="activity-top-bar">
-        <div class="section-title" style="margin-bottom:0">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <rect x="3" y="4" width="18" height="18" rx="2" ry="2"></rect>
-            <line x1="16" y1="2" x2="16" y2="6"></line>
-            <line x1="8" y1="2" x2="8" y2="6"></line>
-            <line x1="3" y1="10" x2="21" y2="10"></line>
-          </svg>
-          <span id="txt-act-title">每日 Token 活跃度与用量走势</span>
-        </div>
-
-        <div class="tabs heatmap-tabs" id="heatmap-tabs" style="margin-bottom:0">
-          <button class="tab-btn active" id="btn-tab-all" onclick="switchAccountView('all', this)">全部账号合并</button>
-          <!-- Account tab buttons injected by JS -->
-        </div>
-      </div>
-
-      <div id="remote-peers-bar" class="remote-peers-bar" style="display:none"></div>
-
-      <!-- Split Grid: Left = Calendar Heatmap, Right = Trend Curve Chart -->
-      <div class="activity-split-grid">
-        <!-- Left: Heatmap -->
-        <div class="activity-pane heatmap-pane">
-          <div class="pane-header">
-            <span class="pane-title" id="txt-cal-title">📅 活跃日历</span>
-            <div class="range-selector" id="heatmap-range-selector">
-              <button class="range-btn" id="btn-range-current" onclick="setHeatmapRange('current', this)">本周 (当前列)</button>
-              <button class="range-btn" id="btn-range-4w" onclick="setHeatmapRange('4w', this)">近4周</button>
-              <button class="range-btn active" id="btn-range-all" onclick="setHeatmapRange('all', this)">全部</button>
-            </div>
-          </div>
-          <div class="heatmap-scroll-wrapper">
-            <div class="heatmap-grid-layout" id="heatmap-grid-container">
-              <!-- Injected by JavaScript -->
-            </div>
-          </div>
-          <div class="pane-metrics-row" id="heatmap-summary-chips">
-            <!-- Summary chips injected by JS -->
-          </div>
-        </div>
-
-        <!-- Right: Trend Curve Chart -->
-        <div class="activity-pane trend-pane">
-          <div class="pane-header" style="flex-wrap:wrap;gap:0.4rem">
-            <span class="pane-title" id="txt-trend-title">📈 Token 消耗走势曲线</span>
-            <div style="display:flex;gap:0.35rem;align-items:center;flex-wrap:wrap">
-              <div class="range-selector" id="dimension-selector">
-                <button class="range-btn active" id="btn-dim-total" onclick="setTrendDimension('total', this)">总计</button>
-                <button class="range-btn" id="btn-dim-models" onclick="setTrendDimension('models', this)">按模型</button>
-                <button class="range-btn" id="btn-dim-rw" onclick="setTrendDimension('breakdown', this)">读/写/缓存</button>
-                <button class="range-btn" id="btn-dim-thinking" onclick="setTrendDimension('thinking', this)">思考/输出</button>
-              </div>
-              <div class="range-selector" id="scale-selector">
-                <button class="range-btn active" id="btn-scale-linear" onclick="setTrendScale('linear', this)">线性</button>
-                <button class="range-btn" id="btn-scale-log" onclick="setTrendScale('log', this)">对数</button>
-              </div>
-              <div class="range-selector" id="trend-range-selector">
-                <button class="range-btn" id="btn-trend-today" onclick="setTrendRange('today', this)">今日按时</button>
-                <button class="range-btn" id="btn-trend-7d" onclick="setTrendRange('7d', this)">近7天</button>
-                <button class="range-btn" id="btn-trend-14d" onclick="setTrendRange('14d', this)">近14天</button>
-                <button class="range-btn active" id="btn-trend-sep" onclick="setTrendRange('sep', this)">9月至今</button>
-                <button class="range-btn" id="btn-trend-all" onclick="setTrendRange('all', this)">全部</button>
-              </div>
-            </div>
-          </div>
-
-          <div class="trend-chart-wrapper" id="trend-chart-wrapper">
-            <!-- Injected by JavaScript -->
-          </div>
-
-          <div class="pane-metrics-row" id="trend-stats-footer">
-            <!-- Injected by JavaScript -->
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <!-- Detailed Conversations Table -->
-    <div class="section-title" style="margin-top: 1rem;">
-      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-        <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
-        <polyline points="14 2 14 8 20 8"/>
-        <line x1="16" y1="13" x2="8" y2="13"/>
-        <line x1="16" y1="17" x2="8" y2="17"/>
-      </svg>
-      <span id="txt-detail-title">近期会话与 Token 详细明细</span>
-    </div>
-
-    <div class="tabs" id="account-tabs">
-      <button class="tab-btn active" id="btn-tab-table-all" onclick="filterTable('all')">全部账号</button>
-      <!-- Injected by JavaScript -->
-    </div>
-
-    <div class="table-card">
-      <table>
-        <thead>
-          <tr>
-            <th id="th-acc">账号</th>
-            <th id="th-sess">会话 ID / 标题</th>
-            <th id="th-active">最后活跃时间</th>
-            <th id="th-reqs">请求次数</th>
-            <th id="th-prompt">输入 (Prompt)</th>
-            <th id="th-cached">缓存 (Cached)</th>
-            <th id="th-think">思维 (Thinking)</th>
-            <th id="th-out">生成 (Output)</th>
-            <th id="th-tot">总 Token 消耗</th>
-          </tr>
-        </thead>
-        <tbody id="detailed-table-body">
-          <!-- Injected by JavaScript -->
-        </tbody>
-      </table>
-      <div id="table-expand-wrapper" style="display: none; padding: 14px; text-align: center; border-top: 1px solid var(--card-border); background: rgba(15, 23, 42, 0.3);">
-        <button id="btn-table-expand" class="btn-table-expand" onclick="toggleTableExpand()">
-          <span id="btn-table-expand-text">展开更多会话</span>
-        </button>
-      </div>
-    </div>
-
-    </div>
   </div>
 
-  <script>
-    const data = {json_data};
+  <main class="main-container" id="top">
+    <!-- KPI Telemetry Strip -->
+    <section class="telemetry-strip glass-surface" aria-label="KPI">
+      <div class="kpi-cell">
+        <div class="kpi-top">
+          <span class="kpi-label" id="lbl-stat-accounts"></span>
+          <span class="kpi-meta-item" style="font-size:10.5px;color:var(--text-secondary)">
+            <span id="lbl-buffer"></span> <button type="button" class="kpi-link mono" id="buffer-pct" onclick="openConfigModal()">5%</button>
+            <span style="opacity:0.4">·</span>
+            <span id="lbl-auto-relay-stat"></span> <button type="button" class="kpi-link" id="auto-relay-stat" onclick="openConfigModal()"></button>
+          </span>
+        </div>
+        <div class="kpi-value-row">
+          <span class="kpi-value tabular" id="total-accounts">0</span>
+          <span class="kpi-unit" id="unit-profiles"></span>
+        </div>
+        <div class="kpi-meta">
+          <span class="kpi-meta-item"><span class="dot-inline dot-green"></span><span id="lbl-ready"></span> <strong class="mono" id="usable-count">0</strong></span>
+          <span class="kpi-meta-item"><span class="dot-inline dot-red"></span><span id="lbl-exhausted"></span> <strong class="mono" id="exhausted-count">0</strong></span>
+          <span class="kpi-meta-item"><span class="dot-inline dot-muted"></span><span id="lbl-active-pids"></span> <strong class="mono" id="active-pids-count">0</strong></span>
+        </div>
+      </div>
 
-    const I18N = {{
-      zh: {{
+      <div class="kpi-cell">
+        <span class="kpi-label" id="lbl-stat-5h"></span>
+        <div class="kpi-value-row">
+          <span class="kpi-value mono" id="total-5h-tokens">0</span>
+          <span class="kpi-unit">Tokens</span>
+        </div>
+        <div class="kpi-meta">
+          <span class="kpi-meta-item"><span id="lbl-5h-reqs"></span> <strong class="mono" id="total-5h-reqs">0</strong></span>
+          <span class="kpi-meta-item"><span id="lbl-5h-thinking"></span> <strong class="mono" id="total-5h-thinking">0</strong></span>
+        </div>
+      </div>
+
+      <div class="kpi-cell">
+        <span class="kpi-label" id="lbl-stat-7d"></span>
+        <div class="kpi-value-row">
+          <span class="kpi-value mono" id="total-7d-tokens">0</span>
+          <span class="kpi-unit">Tokens</span>
+        </div>
+        <div class="kpi-meta">
+          <span class="kpi-meta-item"><span id="lbl-7d-reqs"></span> <strong class="mono" id="total-7d-reqs">0</strong></span>
+          <span class="kpi-meta-item" id="lbl-7d-window"></span>
+        </div>
+      </div>
+
+      <div class="kpi-cell">
+        <span class="kpi-label" id="lbl-stat-all"></span>
+        <div class="kpi-value-row">
+          <span class="kpi-value mono" id="total-all-tokens">0</span>
+          <span class="kpi-unit">Tokens</span>
+        </div>
+        <div class="kpi-meta">
+          <span class="kpi-meta-item"><span id="lbl-all-reqs"></span> <strong class="mono" id="total-all-reqs">0</strong></span>
+          <span class="kpi-meta-item mono" id="gen-time">-</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Remote Peers Bar (hidden when no remote peers configured) -->
+    <section class="peers-bar glass-surface" id="remote-peers-bar" style="display:none;" aria-label="Remote Peers"></section>
+
+    <!-- Concentric Dual Semi-Arc Glass Account Cards -->
+    <section aria-label="Account Quotas">
+      <div class="accounts-grid" id="accounts-container"></div>
+    </section>
+
+    <!-- Activity Heatmap & Smooth Morphing Trend Curve -->
+    <section class="panel glass-surface" aria-label="Activity and Trend">
+      <div class="panel-topbar">
+        <h2 class="section-title" id="txt-act-title"></h2>
+        <div class="spring-slider" id="heatmap-tabs" role="tablist"></div>
+      </div>
+      <div class="analytics-split">
+        <!-- Heatmap Pane -->
+        <div class="analytics-pane">
+          <div class="pane-head">
+            <span class="pane-title" id="txt-cal-title"></span>
+            <div class="spring-slider" id="heatmap-range-selector" role="radiogroup">
+              <span class="glass-thumb" aria-hidden="true"></span>
+              <button class="seg-opt" type="button" id="btn-range-current" data-value="current" onclick="setHeatmapRange('current', this)"></button>
+              <button class="seg-opt" type="button" id="btn-range-4w" data-value="4w" onclick="setHeatmapRange('4w', this)"></button>
+              <button class="seg-opt active" type="button" id="btn-range-all" data-value="all" onclick="setHeatmapRange('all', this)"></button>
+            </div>
+          </div>
+          <div class="heatmap-scroll">
+            <div class="heatmap-grid" id="heatmap-grid-container"></div>
+          </div>
+          <div class="pane-footer" id="heatmap-summary-chips"></div>
+        </div>
+
+        <!-- Morphing Spline Trend Chart Pane -->
+        <div class="analytics-pane">
+          <div class="pane-head">
+            <span class="pane-title" id="txt-trend-title"></span>
+            <div class="controls-cluster">
+              <div class="spring-slider" id="dimension-selector" role="radiogroup">
+                <span class="glass-thumb" aria-hidden="true"></span>
+                <button class="seg-opt active" type="button" id="btn-dim-total" data-value="total" onclick="setTrendDimension('total', this)"></button>
+                <button class="seg-opt" type="button" id="btn-dim-models" data-value="models" onclick="setTrendDimension('models', this)"></button>
+                <button class="seg-opt" type="button" id="btn-dim-rw" data-value="breakdown" onclick="setTrendDimension('breakdown', this)"></button>
+                <button class="seg-opt" type="button" id="btn-dim-thinking" data-value="thinking" onclick="setTrendDimension('thinking', this)"></button>
+              </div>
+              <div class="spring-slider" id="scale-selector" role="radiogroup">
+                <span class="glass-thumb" aria-hidden="true"></span>
+                <button class="seg-opt active" type="button" id="btn-scale-linear" data-value="linear" onclick="setTrendScale('linear', this)"></button>
+                <button class="seg-opt" type="button" id="btn-scale-log" data-value="log" onclick="setTrendScale('log', this)"></button>
+              </div>
+              <div class="spring-slider" id="trend-range-selector" role="radiogroup">
+                <span class="glass-thumb" aria-hidden="true"></span>
+                <button class="seg-opt" type="button" id="btn-trend-today" data-value="today" onclick="setTrendRange('today', this)"></button>
+                <button class="seg-opt" type="button" id="btn-trend-7d" data-value="7d" onclick="setTrendRange('7d', this)"></button>
+                <button class="seg-opt" type="button" id="btn-trend-14d" data-value="14d" onclick="setTrendRange('14d', this)"></button>
+                <button class="seg-opt active" type="button" id="btn-trend-sep" data-value="sep" onclick="setTrendRange('sep', this)"></button>
+                <button class="seg-opt" type="button" id="btn-trend-all" data-value="all" onclick="setTrendRange('all', this)"></button>
+              </div>
+            </div>
+          </div>
+          <div class="chart-box" id="trend-chart-wrapper">
+            <svg class="trend-svg" id="trend-svg" viewBox="0 0 560 146" preserveAspectRatio="none">
+              <defs>
+                <linearGradient id="trend-area-grad" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stop-color="var(--series-total)" stop-opacity="0.22"/>
+                  <stop offset="100%" stop-color="var(--series-total)" stop-opacity="0"/>
+                </linearGradient>
+              </defs>
+              <g id="trend-grid-layer"></g>
+              <path id="trend-area-path" class="trend-area-path" fill="url(#trend-area-grad)" d="" opacity="0"/>
+              <g id="trend-series-layer"></g>
+              <line id="trend-crosshair" x1="0" y1="10" x2="0" y2="124" stroke="var(--glass-border-strong)" stroke-width="1" stroke-dasharray="2 2" style="opacity:0;pointer-events:none;"/>
+              <g id="trend-dots-layer" style="pointer-events:none;"></g>
+              <rect id="trend-hit-area" x="44" y="10" width="504" height="114" fill="transparent" style="cursor:crosshair;"/>
+            </svg>
+          </div>
+          <div class="pane-footer" id="trend-stats-footer"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Detailed Conversations Table -->
+    <section class="panel glass-surface" aria-label="Recent Conversations">
+      <div class="panel-topbar">
+        <h2 class="section-title" id="txt-detail-title"></h2>
+        <div class="spring-slider" id="account-tabs" role="tablist"></div>
+      </div>
+      <div class="table-wrapper" tabindex="0" role="region" aria-labelledby="txt-detail-title">
+        <table class="data-table convos-table" id="convos-table">
+          <thead>
+            <tr>
+              <th id="th-acc"></th>
+              <th id="th-sess"></th>
+              <th id="th-active"></th>
+              <th id="th-reqs" class="num"></th>
+              <th id="th-prompt" class="num"></th>
+              <th id="th-cached" class="num"></th>
+              <th id="th-think" class="num"></th>
+              <th id="th-out" class="num"></th>
+              <th id="th-tot" class="num"></th>
+            </tr>
+          </thead>
+          <tbody id="detailed-table-body"></tbody>
+        </table>
+      </div>
+      <div class="table-expand-row" id="table-expand-wrapper" style="display:none;">
+        <button class="btn btn-sm" id="btn-table-expand-text" type="button" onclick="toggleTableExpand()"></button>
+      </div>
+    </section>
+  </main>
+
+  <!-- Accounts Inventory Drawer -->
+  <dialog id="accounts-drawer" class="overlay-dialog drawer drawer-wide" closedby="any" aria-labelledby="accounts-dialog-title">
+    <div class="dialog-head">
+      <div>
+        <h2 class="dialog-title" id="accounts-dialog-title">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/>
+            <circle cx="9" cy="7" r="4"/>
+            <path d="M22 21v-2a4 4 0 0 0-3-3.87"/>
+            <path d="M16 3.13a4 4 0 0 1 0 7.75"/>
+          </svg>
+          <span id="txt-accounts-title"></span>
+        </h2>
+        <p class="field-desc" id="txt-accounts-hint" style="margin-top:2px;"></p>
+      </div>
+      <button class="btn-icon" type="button" onclick="closeTopLayer(document.getElementById('accounts-drawer'))" aria-label="Close">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+      </button>
+    </div>
+    <div class="dialog-body" style="padding:0;">
+      <div class="table-wrapper" tabindex="0" role="region" aria-labelledby="accounts-dialog-title" style="max-block-size:none;">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th id="th-admin-acc"></th>
+              <th id="th-admin-email"></th>
+              <th id="th-admin-tier"></th>
+              <th id="th-admin-login"></th>
+              <th id="th-admin-region"></th>
+              <th id="th-admin-board"></th>
+            </tr>
+          </thead>
+          <tbody id="account-admin-body"></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="dialog-foot">
+      <button class="btn btn-primary" type="button" onclick="closeTopLayer(document.getElementById('accounts-drawer'))" id="btn-accounts-close"></button>
+    </div>
+  </dialog>
+
+  <!-- Config Liquid Glass Drawer -->
+  <dialog id="config-drawer" class="overlay-dialog drawer" closedby="any" aria-labelledby="cfg-dialog-title">
+    <div class="dialog-head">
+      <h2 class="dialog-title" id="cfg-dialog-title">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+          <line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/>
+          <line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/>
+          <line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/>
+          <line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/>
+        </svg>
+        <span id="txt-config-modal-title"></span>
+      </h2>
+      <button class="btn-icon" type="button" onclick="closeTopLayer(document.getElementById('config-drawer'))" aria-label="Close">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+      </button>
+    </div>
+    <div class="dialog-body">
+      <div class="field-block">
+        <div class="field-row">
+          <label class="field-label" for="cfg-buffer-slider" id="lbl-cfg-buffer"></label>
+          <span class="mono" style="font-size:14.5px;font-weight:700;color:var(--accent);" id="cfg-buffer-display">5.0%</span>
+        </div>
+        <input class="range-input" type="range" id="cfg-buffer-slider" min="0" max="50" step="0.5" value="5" oninput="updateBufferSlider(this.value)">
+        <p class="field-desc" id="desc-cfg-buffer"></p>
+      </div>
+      <div class="divider-line"></div>
+      <div class="field-block">
+        <div class="field-row">
+          <div style="flex:1;min-width:0;">
+            <div class="field-label" id="lbl-cfg-auto-relay"></div>
+            <p class="field-desc" id="desc-cfg-auto-relay"></p>
+          </div>
+          <input type="checkbox" id="cfg-auto-relay-checkbox" checked hidden aria-hidden="true">
+          <button class="switch-btn" id="cfg-auto-relay-switch" type="button" role="switch" aria-checked="true" onclick="toggleConfigSwitch(this)">
+            <span class="switch-thumb"></span>
+          </button>
+        </div>
+      </div>
+      <div class="divider-line"></div>
+      <div class="field-block">
+        <label class="field-label" for="cfg-fallback-select" id="lbl-cfg-fallback"></label>
+        <select class="select-input" id="cfg-fallback-select">
+          <option value="pause" id="opt-pause"></option>
+          <option value="burn" id="opt-burn"></option>
+        </select>
+      </div>
+      <div class="divider-line"></div>
+      <div class="field-block">
+        <div class="field-label" id="lbl-cfg-theme"></div>
+        <p class="field-desc" id="desc-cfg-theme"></p>
+        <div class="spring-slider slider-block" id="slider-theme-tri" role="radiogroup" style="grid-template-columns:repeat(3,1fr);">
+          <span class="glass-thumb" aria-hidden="true"></span>
+          <button class="seg-opt" type="button" id="opt-theme-auto" data-value="light dark"></button>
+          <button class="seg-opt" type="button" id="opt-theme-light" data-value="light"></button>
+          <button class="seg-opt" type="button" id="opt-theme-dark" data-value="dark"></button>
+        </div>
+        <div class="field-desc mono" style="font-size:10.5px;" id="theme-system-hint"></div>
+      </div>
+      <div class="save-toast" id="cfg-save-toast" role="status">
+        <svg class="icon icon-sm" viewBox="0 0 24 24" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
+        <span id="txt-cfg-saved"></span>
+      </div>
+    </div>
+    <div class="dialog-foot">
+      <button class="btn" type="button" onclick="closeTopLayer(document.getElementById('config-drawer'))" id="btn-cfg-cancel"></button>
+      <button class="btn btn-primary" type="button" onclick="saveDashboardConfig()" id="btn-cfg-save"></button>
+    </div>
+  </dialog>
+
+  <!-- Policy Lifecycle Liquid Glass Modal -->
+  <dialog id="policy-modal" class="overlay-dialog modal-centered" closedby="any" aria-labelledby="policy-dialog-title">
+    <div class="dialog-head">
+      <h2 class="dialog-title" id="policy-dialog-title">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/>
+          <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/>
+        </svg>
+        <span id="txt-policy-modal-title"></span>
+      </h2>
+      <button class="btn-icon" type="button" onclick="closePolicyModal()" aria-label="Close">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+      </button>
+    </div>
+    <div class="dialog-body" id="policy-body-content"></div>
+    <div class="dialog-foot">
+      <button class="btn btn-primary" type="button" onclick="closePolicyModal()" id="btn-policy-close"></button>
+    </div>
+  </dialog>
+
+  <!-- Quota Relay Handover Modal -->
+  <dialog id="relay-modal" class="overlay-dialog modal-centered" closedby="any" aria-labelledby="relay-dialog-title">
+    <div class="dialog-head">
+      <h2 class="dialog-title" id="relay-dialog-title">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true">
+          <polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/>
+          <polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/>
+        </svg>
+        <span id="txt-relay-modal-title"></span>
+      </h2>
+      <button class="btn-icon" type="button" onclick="closeRelayModal()" aria-label="Close">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+      </button>
+    </div>
+    <div class="dialog-body">
+      <div style="display:flex;flex-direction:column;gap:8px;font-size:12px;">
+        <div style="display:flex;gap:8px;align-items:center;">
+          <span style="color:var(--text-secondary);min-width:68px;" id="lbl-relay-from"></span>
+          <strong class="mono" id="modal-relay-from-text">--</strong>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <span style="color:var(--text-secondary);min-width:68px;" id="lbl-relay-convo"></span>
+          <span class="mono" id="modal-relay-convo-text" style="font-size:11px;color:var(--text-primary);word-break:break-word;"></span>
+          <select class="select-input mono" id="modal-relay-convo-select" style="display:none;height:30px;font-size:11px;" onchange="onRelayConvoSelectChange(this.value)"></select>
+        </div>
+      </div>
+
+      <div class="field-block">
+        <div class="field-label" style="font-size:11.5px;color:var(--text-secondary);" id="lbl-relay-target"></div>
+        <div class="candidate-list" id="modal-relay-candidates-list"></div>
+      </div>
+
+      <div class="relay-anim-container" id="relay-anim-container">
+        <div class="relay-beam-row">
+          <div class="relay-node" id="relay-node-src">
+            <div class="relay-node-name" id="relay-anim-src-name">--</div>
+            <div class="relay-node-sub" id="relay-anim-src-sub"></div>
+          </div>
+          <div class="relay-beam-track">
+            <div class="relay-beam-progress" id="relay-beam-progress"></div>
+            <div class="relay-beam-spark" id="relay-beam-spark"></div>
+          </div>
+          <div class="relay-node" id="relay-node-dst">
+            <div class="relay-node-name" id="relay-anim-dst-name">--</div>
+            <div class="relay-node-sub" id="relay-anim-dst-sub"></div>
+          </div>
+        </div>
+        <div class="relay-beam-msg" id="relay-beam-msg"></div>
+      </div>
+
+      <div class="relay-result-box" id="relay-result-box">
+        <div id="relay-status-msg"></div>
+        <div class="cmd-box" id="relay-cmd-container">
+          <span id="relay-cmd-text" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></span>
+          <button class="btn btn-sm" type="button" id="btn-copy-text" onclick="copyRelayCmd()"></button>
+        </div>
+      </div>
+    </div>
+    <div class="dialog-foot">
+      <button class="btn" type="button" onclick="closeRelayModal()" id="btn-relay-cancel"></button>
+      <button class="btn btn-primary" type="button" id="btn-relay-submit" onclick="executeRelay()"></button>
+    </div>
+  </dialog>
+
+  <script>
+    const data = __AGY_USAGE_DATA_JSON__;
+
+    const REDUCED_MOTION_MQ = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const FINE_POINTER_MQ = window.matchMedia('(hover: hover) and (pointer: fine)');
+
+    const I18N = {
+      zh: {
         title: "多账号监控看板",
-        subtitle: "Google AI Pro 多环境并发隔离 • 配额智能接管与 Token 分析",
-        live: "实时监控中",
-        langBtn: "English",
-        refresh: "刷新",
+        live: "实时监控",
+        paused: "已暂停",
+        langBtn: "EN",
+        refresh: "刷新数据",
         export: "导出 JSON",
         accountsBtn: "账号清单",
         accountsTitle: "账号清单",
@@ -4703,45 +3984,45 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
         colAccount: "账号",
         colEmail: "邮箱",
         colTier: "订阅档",
-        colLogin: "登录",
+        colLogin: "登录与风控",
         colRegion: "地区",
         colOnBoard: "额度看板",
         loggedIn: "已登录",
         regionYes: "受限",
         regionNo: "正常",
         tierUnknown: "未知",
-        backToBoard: "返回看板",
-        totalAccounts: "总监控账号状态",
+        close: "关闭",
+        cancel: "取消",
+        totalAccounts: "监控账号",
         unitProfiles: "个 Profile",
-        readyCount: "满额就绪:",
-        exhaustedCount: "周额耗尽:",
-        lblBuffer: "保底余量:",
-        activePids: "活跃进程:",
-        stat5h: "近 5 小时全账号消耗",
-        stat7d: "近 7 天全账号消耗",
-        statAll: "全周期总请求与 Token",
-        requests: "总请求:",
-        unitTimes: " 次",
+        readyCount: "就绪:",
+        exhaustedCount: "耗尽:",
+        lblBuffer: "保底:",
+        activePids: "活跃:",
+        stat5h: "近 5 小时消耗",
+        stat7d: "近 7 天消耗",
+        statAll: "全周期总消耗",
+        requests: "请求:",
+        unitTimes: "次",
         thinking: "思维:",
-        rolling7dDesc: "统计窗口:",
         rolling7d: "7天持续滑动",
-        allCalls: "总模型调用:",
-        updated: "更新时间:",
-        allCombined: "全部账号合并",
-        allHostsCombined: "全部合并 (全主机)",
-        localHostOnly: "本机合计",
+        allCalls: "调用:",
+        allCombined: "全部账号",
+        allHostsCombined: "全部合并",
+        localHostOnly: "仅本机",
         hostDist: "主机分布",
         localHostLabel: "本机",
         peerOnline: "在线",
         peerOfflineCached: "离线·缓存",
         peerOfflineNoData: "离线·无缓存",
-        syncPeersBtn: "🔄 同步远端",
+        syncPeersBtn: "同步远端",
         syncingPeers: "同步中...",
-        remoteHostsLabel: "跨机聚合:",
+        remoteHostsLabel: "跨机聚合",
+        legendArcs: "外环 5H · 内环 7D · 标尺 保底",
         accTabPrefix: "账号",
         actTitle: "每日 Token 活跃度与用量走势",
-        calTitle: "📅 活跃日历",
-        rangeCurrent: "本周 (当前列)",
+        calTitle: "活跃日历",
+        rangeCurrent: "本周",
         range4w: "近4周",
         rangeAll: "全部",
         rangeTodayHourly: "今日按时",
@@ -4750,141 +4031,148 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
         rangeSep: "9月至今",
         scaleLinear: "线性",
         scaleLog: "对数",
-        trendTitle: "📈 Token 消耗走势曲线",
+        trendTitle: "Token 走势曲线",
         dimTotal: "总计",
         dimModels: "按模型",
         dimRW: "读/写/缓存",
         dimThinking: "思考/输出",
         modelDist: "模型分布",
-        dayMon: "一", dayWed: "三", dayFri: "五", daySun: "日",
-        todayUsage: "🌟 今日消耗:",
-        activeDays: "活跃天数:",
+        dayLabels: ["一", "", "三", "", "五", "", "日"],
+        todayUsage: "今日:",
+        activeDays: "活跃:",
         unitDays: "天",
         rangeTotal: "区间总量:",
-        totalCalls: "总调用:",
-        peakDay: "最高单日:",
-        dailyAvg: "日均消耗:",
+        peakDay: "峰值:",
+        dailyAvg: "日均:",
         peakHour: "峰值时段:",
-        hourlyAvg: "时均消耗:",
+        hourlyAvg: "时均:",
+        readLbl: "读",
+        cachedLbl: "缓存",
+        writeLbl: "写",
+        pureOutLbl: "纯输出",
         detailTitle: "近期会话与 Token 详细明细",
         allAccTab: "全部账号",
         thAccount: "账号",
-        thSession: "会话 ID / 标题",
-        thLastActive: "最后活跃时间",
-        thRequests: "请求次数",
-        thPrompt: "输入 (Prompt)",
-        thCached: "缓存 (Cached)",
-        thThinking: "思维 (Thinking)",
-        thOutput: "生成 (Output)",
-        thTotal: "总 Token 消耗",
-        thActions: "操作",
-        btnRelay: "🚀 接力",
-        btnRelayAccount: "⚡ 账号接力",
+        thSession: "会话标题 / ID",
+        thLastActive: "最后活跃",
+        thRequests: "请求",
+        thPrompt: "输入",
+        thCached: "缓存",
+        thThinking: "思维",
+        thOutput: "生成",
+        thTotal: "总 Token",
+        tblLabelSess: '"会话"',
+        tblLabelActive: '"最后活跃"',
+        tblLabelReqs: '"请求"',
+        tblLabelPrompt: '"输入"',
+        tblLabelCached: '"缓存"',
+        tblLabelThink: '"思维"',
+        tblLabelOut: '"生成"',
+        tblLabelTot: '"总 Token"',
+        btnRelay: "接力",
+        btnRelayAccount: "接力",
         accountRelayTip: "将此账号当前任务无缝接续至其他账号",
-        relayModalTitle: "⚡ 账号算力接力",
+        relayModalTitle: "账号算力接力",
         relayFromLabel: "源账号:",
         relayConvoLabel: "接力会话:",
         relayTargetLabel: "选择接力目标账号:",
-        relayBtnSubmit: "⚡ 确认接力",
+        relayBtnSubmit: "确认接力",
         relayClose: "关闭",
         relayAnimSrcSub: "交出现场",
         relayAnimDstSub: "等待接棒",
         relayAnimMsgReady: "准备接力传输...",
-        relaySuccess: "接力成功！",
+        relaySuccess: "接力成功",
         relayResumePrompt: "请在终端运行以下命令继续会话:",
-        relayAutoSwitchedMsg: "接力指令已直接送达终端！会话正在当前分屏自动接续，无需手动执行命令。",
+        relayAutoSwitchedMsg: "接力指令已直接送达终端，会话正在当前分屏自动接续。",
         relayAutoSwitchedSub: "守护进程（SessionRunner）已自动完成上下文热迁移并切换配额账号。",
-        showMoreConvos: "展开更多会话 (已展示 10 / 共 {{total}} 条) ▼",
-        showLessConvos: "收起会话 (仅保留最近 10 条) ▲",
-
-
-
-        relayAutoPick: "★ 智能推荐 (算力最充裕)",
+        relayMultiplexerSub: "终端多路复用器已就地注入接力启动指令并刷新分屏标签。",
+        relayStep1: "1/3: 正在同步会话上下文与历史脑图 (SQLite & Brain)...",
+        relayStep2: "2/3: 正在向终端分屏派发温和交接信号与续跑指令...",
+        relayStep3: "3/3: 接力交接已完成，目标账号已就绪接管。",
+        relayOfflineMsg: "离线模式：已就地生成接力启动指令。",
+        relayingText: "正在接力...",
+        copyText: "复制",
+        copiedText: "已复制",
+        showMoreConvos: "展开更多会话 (已展示 10 / 共 {{total}} 条)",
+        showLessConvos: "收起会话 (仅保留最近 10 条)",
+        relayAutoPick: "智能推荐",
         relayCooldownHint: "5H配额告急，建议接力到空闲账号",
-        relayAutoRefreshTitle: "自动刷新",
+        relayIneligiblePrefix: "不可用: ",
         relayAutoRefreshPaused: "已暂停",
-        gModelsTitle: "♊ GEMINI MODELS (Flash, Pro)",
-        modelsTitle: "模型额度明细",
-        unitModels: "款",
-        tagThinking: "思考",
         label5h: "5H",
         labelWeekly: "7D",
-        labelClaude: "Claude",
-        officialQuota: "官方配额余量",
-        limit5hRem: "5 小时配额余量",
-        limitWkRem: "周度配额余量",
-
-        countdown5h: "⏳ 5H 刷新倒计时:",
-        countdownWk: "⏳ 周刷新倒计时:",
-        ready5h: "✅ 5小时配额:",
-        readyWk: "✅ 周度配额:",
-        ready100: "100% 满额可用",
+        rem5h: "5H 余量",
+        reset5h: "5H 重置",
+        rem7d: "7D 余量",
+        reset7d: "7D 重置",
         ready100Short: "满额",
         pendingAuth: "待认证",
         disabledStatus: "已停用",
-        disabledWeeklyLimit: "周配额耗尽，5H限额停用",
-        statusDisabled: "🚫 周配额耗尽 (5H停用)",
-        claudeTitle: "🧠 Claude & GPT",
-        claudeWk: "周配额",
-        claudeRem: "周度余量",
-        claudeCd: "⏳ 刷新倒计时:",
-        claudeStatus: "○ 状态:",
-        claudeQuota: "✅ 配额:",
-        claude100: "100% 充裕",
+        notIncluded: "未包含",
+        only7d: "仅7D",
         needLogin: "需登录",
-        localHistory: "📊 本地 Token 历史消耗",
-        totalTokens: "总Tokens",
-        chip5hTok: "5H消耗:",
-        chip5hReq: "5H请求:",
-        chip7dTok: "7天消耗:",
-        chip7dReq: "7天请求:",
-        statusReady: "● 可用",
-        statusReady100: "● 满额可用",
-        statusExhausted: "🚫 周额度已耗尽",
-        statusExhaustedGemini: "🚫 Gemini额度已耗尽",
-        statusExhaustedBoth: "🚫 额度已耗尽",
-        statusCooldown: "⏳ 5H冷却中",
-        statusNotAuth: "○ 未登录",
-        statusRegion: "⚠️ 地区受限",
-        statusVerification: "⚠️ 需账号验证",
-        statusClaudeEx: "⚠️ Claude已耗尽",
-        pidRunning: "● 运行中",
-        pidSingle: "● PID:",
-        pidIdle: "○ 空闲",
+        verifyShort: "待验证",
+        pausedShort: "熔断",
+        statAllShort: "总",
+        statusReady: "可用",
+        statusReady100: "满额可用",
+        statusExhausted: "周额耗尽",
+        statusExhaustedGemini: "Gemini已耗尽",
+        statusExhaustedBoth: "额度已耗尽",
+        statusCooldown: "5H冷却中",
+        statusNotAuth: "未登录",
+        statusRegion: "地区受限",
+        statusVerification: "需账号验证",
+        statusClaudeEx: "Claude已耗尽",
+        statusExpired: "凭证已过期",
+        statusExpiringSoon: "Token 临期",
+        statusAutoRefresh: "自动刷新就绪",
+        statusQuotaUnavail: "配额不可用",
+        statusLbl: "状态",
+        pidRunning: "运行中",
+        pidSingle: "PID",
+        pidIdle: "空闲",
         aliasTitle: "终端别名: ",
         noRecords: "暂无会话或尚未产生 Token 消耗记录",
-        released: "已释放 (可恢复)",
+        released: "已释放",
         releasedExact: "已释放",
         noPending: "无待释放请求",
         exactReleaseTime: "预计精确释放时间: ",
         localTimeSuffix: " (本地时间)",
-        todayDot: "今日: ",
-        nowDot: "当前: ",
-        dayUnit: "天 ",
         todaySubLabel: "今日",
         nowSubLabel: "当前",
+        dayUnit: "天 ",
         policyBtn: "接管策略",
         configBtn: "接管设置",
-        policyModalTitle: "📖 多账号接管策略与生命周期流程图",
-        configModalTitle: "⚙️ 策略与接管设置",
+        policyModalTitle: "多账号接管策略与生命周期",
+        policyIntro: "保底余量守护、事务级 WAL 热备份、智能挂起唤醒与防并发主动退场，确保多终端会话连续不断点。",
+        policyPhases: [
+          ["Phase 1", "启动前就绪选优 (Launch Readiness Selection)", "启动会话时校验周配额与 5H 余量。若低于保底阈值且开启自动接管，自动推荐空闲且余量最高的账号。"],
+          ["Phase 2", "运行期静默守护 (Quiet Runtime Watchdog)", "开启 <code>auto_relay=true</code> 时后台按 180s 周期结合跨进程缓存检查配额；关闭时停止后台配额轮询，零风控开销。"],
+          ["Phase 3", "SQLite WAL 热备份与原地接力 (Online Backup)", "通过 SQLite Online Backup API 热备 <code>conversations/&lt;cid&gt;.db</code> 与脑图元数据，随后拉起目标账号续跑。"],
+          ["Phase 4", "保护性挂起与动态唤醒 (Protective Suspend)", "无可用空闲账号时进入倒计时挂起；一旦其他账号释放或最早窗口解冻，立即自动唤醒并重新拉起任务。"],
+          ["Phase 5", "防脑裂双跑与主动退场 (Anti-Conflict Auto-Exit)", "挂起期间实时扫描 <code>presence/*.lock</code> 与进程文件描述符，发现已在他处运行时立即安全退出（退出码 0）。"],
+        ],
+        configModalTitle: "策略与接管设置",
         lblCfgBuffer: "5H 配额保底余量比例",
-        descCfgBuffer: "当账号 5H 剩余配额低于此阈值时，自动触发接力迁移或保护性挂起，防止把当前账号额度完全打光。",
-        lblCfgAutoRelay: "自动接管开关 (Auto Takeover)",
-        descCfgAutoRelay: "开启时：每 3 分钟检查配额并在触碰保底时自动迁移至空闲就绪账号。关闭时：停止后台配额轮询（防风控），仅保留本地会话追踪与看板手动接力。",
+        descCfgBuffer: "拖动时所有 5H 半弧上的径向保底标尺会实时旋转。低于阈值时触发接力迁移或保护性挂起。",
+        lblCfgAutoRelay: "自动接管 (Auto Takeover)",
+        descCfgAutoRelay: "开启时：每 3 分钟检查配额并自动迁移至空闲就绪账号。关闭时：停止后台配额轮询（防风控），仅保留本地会话追踪与看板手动接力。",
         lblCfgFallback: "无替代账号可用时策略",
-        optPause: "挂起倒计时等待（推荐，等账号配额刷新自动唤醒）",
+        optPause: "挂起倒计时等待（推荐，配额刷新自动唤醒）",
         optBurn: "继续消耗保底余量（直至 0% 彻底耗尽）",
-        btnSaveConfig: "💾 保存设置",
+        lblCfgTheme: "外观主题",
+        descCfgTheme: "默认跟随系统；可点击或左右拖动切换。",
+        themeAuto: "跟随系统",
+        themeLight: "浅色",
+        themeDark: "深色",
+        themeHint: os => `当前系统偏好：${os}`,
+        btnSaveConfig: "保存设置",
         saving: "保存中...",
-        configSavedToast: "✓ 设置已保存并在所有终端实时生效！",
+        configSavedToast: "设置已保存并在所有终端实时生效",
         statusOn: "开启",
         statusOff: "关闭",
-        lblAutoRelayStat: "自动接管:",
-        statusExpired: "⚠️ 凭证已过期",
-        statusExpiringSoon: "⚠️ Token 临期",
-        statusAutoRefresh: "自动刷新就绪",
-        statusValid: "有效",
-        statusQuotaUnavail: "⚠️ 配额不可用",
+        lblAutoRelayStat: "接管:",
         relayDisabledNotAuth: "未登录，无法发起接力",
         relayDisabledExpired: "凭证已过期，无法发起接力",
         relayDisabledRegion: "地区受限，无法发起接力",
@@ -4894,8 +4182,8 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
         relayNoTargetBtn: "无可接力目标",
         relayNoTargetTitle: "当前无可用的接力目标账号",
         relayNoTargetMsg: "所有其他候选账号均未登录、地区受限、凭证已过期或配额已耗尽。请先登录或刷新目标账号凭证。",
-        relayReasonNotAuth: "未登录 (需 login)",
-        relayReasonExpired: "凭证已过期 (需刷新)",
+        relayReasonNotAuth: "未登录",
+        relayReasonExpired: "凭证已过期",
         relayReasonRegion: "地区受限",
         relayReasonVerification: "需安全验证 (已退避)",
         relayReasonCooldown: "5H配额耗尽/冷却中",
@@ -4907,12 +4195,15 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
         maskEmailBtn: "邮箱打码",
         unmaskEmailBtn: "显示邮箱",
         emailMaskedTip: "已打码",
-      }},
-      en: {{
+        themeTip: "切换深浅主题",
+        osDark: "深色",
+        osLight: "浅色",
+      },
+      en: {
         title: "Multi-Account Dashboard",
-        subtitle: "Google AI Pro Environment Isolation • Smart Relay & Token Analytics",
         live: "Live",
-        langBtn: "中文",
+        paused: "Paused",
+        langBtn: "中",
         refresh: "Refresh",
         export: "Export JSON",
         accountsBtn: "Accounts",
@@ -4921,30 +4212,29 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
         colAccount: "Account",
         colEmail: "Email",
         colTier: "Plan",
-        colLogin: "Sign-in",
+        colLogin: "Auth & Risk",
         colRegion: "Region",
         colOnBoard: "On board",
         loggedIn: "Signed in",
         regionYes: "Restricted",
         regionNo: "OK",
         tierUnknown: "Unknown",
-        backToBoard: "Back to board",
+        close: "Close",
+        cancel: "Cancel",
         totalAccounts: "Monitored Profiles",
         unitProfiles: "Profiles",
         readyCount: "Ready:",
         exhaustedCount: "Exhausted:",
-        lblBuffer: "Reserve Buffer:",
-        activePids: "Active PIDs:",
+        lblBuffer: "Buffer:",
+        activePids: "Active:",
         stat5h: "5H Token Usage",
         stat7d: "7D Token Usage",
-        statAll: "All-Time Calls & Tokens",
-        requests: "Requests:",
+        statAll: "All-Time Usage",
+        requests: "Reqs:",
         unitTimes: " calls",
-        thinking: "Thinking:",
-        rolling7dDesc: "Window:",
+        thinking: "Think:",
         rolling7d: "7D Rolling",
-        allCalls: "Total Calls:",
-        updated: "Updated:",
+        allCalls: "Calls:",
         allCombined: "All Accounts",
         allHostsCombined: "All Hosts",
         localHostOnly: "Local Host",
@@ -4953,124 +4243,164 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
         peerOnline: "Online",
         peerOfflineCached: "Offline (cached)",
         peerOfflineNoData: "Offline",
-        syncPeersBtn: "🔄 Sync Peers",
+        syncPeersBtn: "Sync Peers",
         syncingPeers: "Syncing...",
-        remoteHostsLabel: "Remote Hosts:",
+        remoteHostsLabel: "Remote Hosts",
+        legendArcs: "Outer 5H · Inner 7D · Tick Buffer",
         accTabPrefix: "Account",
         actTitle: "Daily Token Activity & Usage Trend",
-        calTitle: "📅 Activity Calendar",
+        calTitle: "Activity Calendar",
         rangeCurrent: "Week",
         range4w: "4W",
         rangeAll: "All",
         rangeTodayHourly: "Today 1H",
         range7d: "7D",
         range14d: "14D",
-        rangeSep: "Sep",
+        rangeSep: "Sep+",
         scaleLinear: "Linear",
         scaleLog: "Log",
-        trendTitle: "📈 Token Trend",
+        trendTitle: "Token Trend",
         dimTotal: "Total",
         dimModels: "By Model",
-        dimRW: "Read/Write/Cache",
-        dimThinking: "Thinking/Output",
+        dimRW: "In/Out/Cache",
+        dimThinking: "Think/Out",
         modelDist: "By Model",
-        dayMon: "M", dayWed: "W", dayFri: "F", daySun: "S",
-        todayUsage: "🌟 Today:",
+        dayLabels: ["M", "", "W", "", "F", "", "S"],
+        todayUsage: "Today:",
         activeDays: "Active:",
-        unitDays: "Days",
+        unitDays: "d",
         rangeTotal: "Total:",
-        totalCalls: "Calls:",
         peakDay: "Peak:",
-        dailyAvg: "Daily Avg:",
-        peakHour: "Peak Hour:",
-        hourlyAvg: "Hourly Avg:",
-        detailTitle: "Recent Conversations & Detailed Token Usage",
+        dailyAvg: "Avg/d:",
+        peakHour: "Peak:",
+        hourlyAvg: "Avg/h:",
+        readLbl: "In",
+        cachedLbl: "Cache",
+        writeLbl: "Out",
+        pureOutLbl: "Output",
+        detailTitle: "Recent Conversations & Token Usage",
         allAccTab: "All Accounts",
         thAccount: "Account",
-        thSession: "Session ID / Title",
+        thSession: "Title / Session ID",
         thLastActive: "Last Active",
-        thRequests: "Requests",
+        thRequests: "Reqs",
         thPrompt: "Prompt",
         thCached: "Cached",
         thThinking: "Thinking",
         thOutput: "Output",
-        thTotal: "Total Tokens",
-        thActions: "Actions",
-        btnRelay: "🚀 Relay",
-        btnRelayAccount: "⚡ Relay",
+        thTotal: "Total",
+        tblLabelSess: '"Session"',
+        tblLabelActive: '"Last Active"',
+        tblLabelReqs: '"Reqs"',
+        tblLabelPrompt: '"Prompt"',
+        tblLabelCached: '"Cached"',
+        tblLabelThink: '"Thinking"',
+        tblLabelOut: '"Output"',
+        tblLabelTot: '"Total"',
+        btnRelay: "Relay",
+        btnRelayAccount: "Relay",
         accountRelayTip: "Relay this account's active task to another profile",
-        relayModalTitle: "⚡ Account Quota Relay",
-        relayFromLabel: "Source Profile:",
-        relayConvoLabel: "Active Task:",
+        relayModalTitle: "Account Quota Relay",
+        relayFromLabel: "Source:",
+        relayConvoLabel: "Session:",
         relayTargetLabel: "Select Target Profile:",
-        relayBtnSubmit: "⚡ Execute Relay",
+        relayBtnSubmit: "Execute Relay",
         relayClose: "Close",
-        relayAnimSrcSub: "Source Active",
-        relayAnimDstSub: "Target Ready",
+        relayAnimSrcSub: "Source",
+        relayAnimDstSub: "Target",
         relayAnimMsgReady: "Preparing relay handoff...",
-        relaySuccess: "Relay Successful!",
+        relaySuccess: "Relay Successful",
         relayResumePrompt: "Run the following command in terminal to continue:",
-        relayAutoSwitchedMsg: "Relay command dispatched to terminal! Session is automatically resuming in-place.",
-        relayAutoSwitchedSub: "SessionRunner supervisor has hot-migrated the context and switched account profile.",
-        showMoreConvos: "Show more conversations (showing 10 of {{total}}) ▼",
-        showLessConvos: "Collapse conversations (show recent 10) ▲",
-
-
-
-        relayAutoPick: "★ Auto-Recommended (Highest Quota)",
-        relayCooldownHint: "5H Low • Ready to Relay",
-        relayAutoRefreshTitle: "Auto-refresh",
+        relayAutoSwitchedMsg: "Relay command dispatched to terminal. Session is resuming in-place.",
+        relayAutoSwitchedSub: "SessionRunner supervisor hot-migrated the context and switched account profile.",
+        relayMultiplexerSub: "Multiplexer injected relay command and refreshed pane label.",
+        relayStep1: "1/3: Syncing conversation context & brain index...",
+        relayStep2: "2/3: Dispatching handoff signal & auto-resume prompt...",
+        relayStep3: "3/3: Handover complete. Target profile ready.",
+        relayOfflineMsg: "Offline mode: relay command generated.",
+        relayingText: "Relaying...",
+        copyText: "Copy",
+        copiedText: "Copied",
+        showMoreConvos: "Show more conversations (10 of {{total}})",
+        showLessConvos: "Collapse conversations (recent 10)",
+        relayAutoPick: "Recommended",
+        relayCooldownHint: "5H Low - ready to relay",
+        relayIneligiblePrefix: "Ineligible: ",
         relayAutoRefreshPaused: "Paused",
-        gModelsTitle: "♊ GEMINI MODELS (Flash, Pro)",
-        modelsTitle: "Model Quotas",
-        unitModels: "models",
-        tagThinking: "Thinking",
         label5h: "5H",
         labelWeekly: "7D",
-        labelClaude: "Claude",
-        officialQuota: "Official Quota",
-        limit5hRem: "5-Hour Limit Remaining",
-        limitWkRem: "Weekly Limit Remaining",
-
-        countdown5h: "⏳ 5H Reset In:",
-        countdownWk: "⏳ Weekly Reset In:",
-        ready5h: "✅ 5-Hour Quota:",
-        readyWk: "✅ Weekly Quota:",
-        ready100: "100% Available",
+        rem5h: "5H Rem",
+        reset5h: "5H Reset",
+        rem7d: "7D Rem",
+        reset7d: "7D Reset",
         ready100Short: "Full",
-        pendingAuth: "Pending Auth",
+        pendingAuth: "Pending",
         disabledStatus: "Disabled",
-        disabledWeeklyLimit: "Weekly limit reached, 5H disabled",
-        statusDisabled: "🚫 Weekly Limit Reached (5H Disabled)",
-        claudeTitle: "🧠 Claude & GPT",
-        claudeWk: "Weekly Quota",
-        claudeRem: "Weekly Remaining",
-        claudeCd: "⏳ Reset In:",
-        claudeStatus: "○ Status:",
-        claudeQuota: "✅ Quota:",
-        claude100: "100% Available",
-        needLogin: "Login Required",
-        localHistory: "📊 Local Token History",
-        totalTokens: "Total Tokens",
-        chip5hTok: "5H Tokens:",
-        chip5hReq: "5H Reqs:",
-        chip7dTok: "7D Tokens:",
-        chip7dReq: "7D Reqs:",
-        statusReady: "● Ready",
-        statusReady100: "● Ready (100%)",
-        statusExhausted: "🚫 Weekly Limit Reached",
-        statusExhaustedGemini: "🚫 Gemini Quota Exhausted",
-        statusExhaustedBoth: "🚫 Quota Exhausted",
-        statusCooldown: "⏳ 5H Cooldown",
-        statusNotAuth: "○ Not Logged In",
-        statusRegion: "⚠️ Region Restricted",
-        statusVerification: "⚠️ Verification Required",
-        statusClaudeEx: "⚠️ Claude Exhausted",
-        statusExpired: "⚠️ Token Expired",
-        statusExpiringSoon: "⚠️ Token Expiring Soon",
+        notIncluded: "N/A",
+        only7d: "7D only",
+        needLogin: "Login",
+        verifyShort: "Verify",
+        pausedShort: "Paused",
+        statAllShort: "All",
+        statusReady: "Ready",
+        statusReady100: "Ready (100%)",
+        statusExhausted: "Weekly Exhausted",
+        statusExhaustedGemini: "Gemini Exhausted",
+        statusExhaustedBoth: "Quota Exhausted",
+        statusCooldown: "5H Cooldown",
+        statusNotAuth: "Not Logged In",
+        statusRegion: "Region Restricted",
+        statusVerification: "Verification Required",
+        statusClaudeEx: "Claude Exhausted",
+        statusExpired: "Token Expired",
+        statusExpiringSoon: "Token Expiring Soon",
         statusAutoRefresh: "Auto-refresh Ready",
-        statusValid: "Valid",
-        statusQuotaUnavail: "⚠️ Quota Unavailable",
+        statusQuotaUnavail: "Quota Unavailable",
+        statusLbl: "Status",
+        pidRunning: "Running",
+        pidSingle: "PID",
+        pidIdle: "Idle",
+        aliasTitle: "Terminal Alias: ",
+        noRecords: "No conversations or token records found",
+        released: "Reset",
+        releasedExact: "Reset",
+        noPending: "No pending requests",
+        exactReleaseTime: "Estimated Reset: ",
+        localTimeSuffix: " (Local)",
+        todaySubLabel: "Today",
+        nowSubLabel: "Now",
+        dayUnit: "d ",
+        policyBtn: "Policy",
+        configBtn: "Settings",
+        policyModalTitle: "Multi-Account Relay & Lifecycle Policy",
+        policyIntro: "Buffer protection, atomic SQLite WAL backup, smart wakeup, and anti-conflict auto-exit keep multi-pane sessions continuous.",
+        policyPhases: [
+          ["Phase 1", "Launch Readiness Selection", "Validates weekly and 5H quota on startup; auto-selects the healthiest idle account if below buffer threshold."],
+          ["Phase 2", "Quiet Runtime Watchdog", "With <code>auto_relay=true</code>, polls quota every 180s via shared cache; disabling stops background quota polling completely."],
+          ["Phase 3", "SQLite WAL Backup & Resume", "Uses SQLite Online Backup API for <code>conversations/&lt;cid&gt;.db</code> and resumes cleanly on the target account."],
+          ["Phase 4", "Protective Suspend & Wakeup", "Waits with live countdown when no target is idle; wakes immediately when another slot frees or resets."],
+          ["Phase 5", "Anti-Split-Brain Auto-Exit", "Checks <code>presence/*.lock</code> and live FDs during suspend and exits cleanly (code 0) if resumed elsewhere."],
+        ],
+        configModalTitle: "Policy & Relay Settings",
+        lblCfgBuffer: "5H Reserve Buffer Ratio",
+        descCfgBuffer: "Drag to rotate the radial threshold tick across every active 5H semi-arc.",
+        lblCfgAutoRelay: "Automatic Takeover (Auto Relay)",
+        descCfgAutoRelay: "When enabled: polls quota every 3 min and auto-migrates to an idle ready account. When disabled: stops background quota polling (anti-risk-control) while keeping local session tracking and manual relay.",
+        lblCfgFallback: "When No Alternative Account Available",
+        optPause: "Suspend with Countdown (Recommended)",
+        optBurn: "Burn Buffer (Keep running until 0%)",
+        lblCfgTheme: "Appearance",
+        descCfgTheme: "Follows system by default; click or slide directly to switch.",
+        themeAuto: "System",
+        themeLight: "Light",
+        themeDark: "Dark",
+        themeHint: os => `OS preference: ${os}`,
+        btnSaveConfig: "Save Settings",
+        saving: "Saving...",
+        configSavedToast: "Settings saved and active across all sessions",
+        statusOn: "ON",
+        statusOff: "OFF",
+        lblAutoRelayStat: "Relay:",
         relayDisabledNotAuth: "Not logged in, cannot relay",
         relayDisabledExpired: "Token expired, cannot relay",
         relayDisabledRegion: "Region restricted, cannot relay",
@@ -5090,102 +4420,507 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
         relayReasonQuotaUnavail: "Quota unavailable",
         relayReasonIneligible: "Ineligible",
         noOtherAccounts: "No other profiles configured",
-        pidRunning: "● Running",
-        pidSingle: "● PID:",
-        pidIdle: "○ Idle",
-        aliasTitle: "Terminal Alias: ",
-        noRecords: "No conversations or token records found",
-        released: "Reset (Available)",
-        releasedExact: "Reset",
-        noPending: "No pending requests",
-        exactReleaseTime: "Estimated Exact Reset Time: ",
-        localTimeSuffix: " (Local Time)",
-        todayDot: "Today: ",
-        nowDot: "Now: ",
-        dayUnit: "d ",
-        todaySubLabel: "Today",
-        nowSubLabel: "Now",
-        policyBtn: "Policy Guide",
-        configBtn: "Settings",
-        policyModalTitle: "📖 Multi-Account Relay & Lifecycle Policy",
-        configModalTitle: "⚙️ Policy & Relay Settings",
-        lblCfgBuffer: "5H Reserve Buffer Ratio",
-        descCfgBuffer: "When 5H remaining quota drops below this threshold, automatically triggers relay or graceful suspension.",
-        lblCfgAutoRelay: "Automatic Takeover (Auto Relay)",
-        descCfgAutoRelay: "When enabled: polls quota every 3 min and automatically migrates to an idle ready account. When disabled: stops background quota polling (anti-risk-control) while keeping local session tracking and manual relay.",
-        lblCfgFallback: "When No Alternative Account Available",
-        optPause: "Suspend with Countdown (Recommended: auto-wakes on quota reset)",
-        optBurn: "Burn Buffer (Keep running until 0%)",
-        btnSaveConfig: "💾 Save Settings",
-        saving: "Saving...",
-        configSavedToast: "✓ Settings saved and active across all sessions!",
-        statusOn: "ON",
-        statusOff: "OFF",
-        lblAutoRelayStat: "Auto Relay:",
         maskEmailBtn: "Mask Email",
         unmaskEmailBtn: "Show Email",
         emailMaskedTip: "Masked",
-      }}
-    }};
+        themeTip: "Toggle theme",
+        osDark: "Dark",
+        osLight: "Light",
+      }
+    };
 
-    let currentLang = localStorage.getItem('agy_dashboard_lang') || 'zh';
-    let emailMasked = localStorage.getItem('agy_mask_email') === '1';
+    let currentLang = 'zh';
+    let emailMasked = false;
+    try {
+      currentLang = localStorage.getItem('agy_dashboard_lang') || 'zh';
+      emailMasked = localStorage.getItem('agy_mask_email') === '1';
+    } catch (_) {}
 
-    function maskEmailStr(raw) {{
+    function t(key) {
+      if (I18N[currentLang] && Object.prototype.hasOwnProperty.call(I18N[currentLang], key)) {
+        return I18N[currentLang][key];
+      }
+      if (I18N.zh && Object.prototype.hasOwnProperty.call(I18N.zh, key)) {
+        return I18N.zh[key];
+      }
+      return key;
+    }
+
+    function maskEmailStr(raw) {
       if (!raw || raw === '-') return raw || '-';
       const s = String(raw).trim();
       const atIdx = s.indexOf('@');
-      if (atIdx <= 0) {{
+      if (atIdx <= 0) {
         return s.length > 2 ? (s.slice(0, 2) + '****') : '***';
-      }}
+      }
       const local = s.slice(0, atIdx);
       const domain = s.slice(atIdx + 1);
       const maskedLocal = (local.length > 3 ? local.slice(0, 2) : local.slice(0, 1)) + '****';
       const dotIdx = domain.lastIndexOf('.');
       const maskedDomain = dotIdx > 0 ? (domain.slice(0, 1) + '***' + domain.slice(dotIdx)) : '***';
-      return `${{maskedLocal}}@${{maskedDomain}}`;
-    }}
+      return `${maskedLocal}@${maskedDomain}`;
+    }
 
-    function formatEmail(raw) {{
+    function formatEmail(raw) {
       return emailMasked ? maskEmailStr(raw) : (raw || '-');
-    }}
+    }
 
-    function updateEmailMaskBtn() {{
+    function escAttr(str) {
+      return String(str || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    }
+
+    function formatNumber(num) {
+      return Number(num || 0).toLocaleString();
+    }
+
+    function formatCompact(num) {
+      const v = Number(num || 0);
+      if (v >= 1000000) return `${(v / 1000000).toFixed(2)}M`;
+      if (v >= 1000) return `${Math.round(v / 1000)}K`;
+      return String(v);
+    }
+
+    function updateEmailMaskBtn() {
       const btn = document.getElementById('mask-email-btn');
-      const icon = document.getElementById('mask-email-icon');
-      const txt = document.getElementById('txt-mask-email');
-      if (icon) icon.innerText = emailMasked ? '👁️' : '🙈';
-      if (txt) txt.innerText = emailMasked ? t('unmaskEmailBtn') : t('maskEmailBtn');
-      if (btn) btn.classList.toggle('btn-active-mask', emailMasked);
-    }}
+      if (!btn) return;
+      const tip = emailMasked ? t('unmaskEmailBtn') : t('maskEmailBtn');
+      btn.title = tip;
+      btn.setAttribute('aria-label', tip);
+      btn.classList.toggle('btn-active-mask', emailMasked);
+    }
 
-    function toggleEmailMask() {{
+    function toggleEmailMask() {
       emailMasked = !emailMasked;
-      localStorage.setItem('agy_mask_email', emailMasked ? '1' : '0');
+      try { localStorage.setItem('agy_mask_email', emailMasked ? '1' : '0'); } catch (_) {}
+      updateEmailMaskBtn();
       initDashboard();
       updateCountdowns();
-    }}
+    }
 
-    function t(key) {{
-      if (I18N[currentLang] && Object.prototype.hasOwnProperty.call(I18N[currentLang], key)) {{
-        return I18N[currentLang][key];
-      }}
-      if (I18N['zh'] && Object.prototype.hasOwnProperty.call(I18N['zh'], key)) {{
-        return I18N['zh'][key];
-      }}
-      return key;
-    }}
+    function renderTierBadge(sub) {
+      const s = sub || {};
+      const tier = (s.tier || '').toUpperCase();
+      const label = String(s.label || '');
+      const mult = String(s.multiplier || '');
+      if (tier === 'ULTRA') {
+        const is5x = (mult === '5x' || label.toLowerCase().includes('5x'));
+        const cls = is5x ? 'tier-ultra-5x' : 'tier-ultra-20x';
+        const text = is5x ? 'ULTRA 5x' : 'ULTRA 20x';
+        return `<span class="tier-badge ${cls}" title="${escAttr(label || text)}">${text}</span>`;
+      }
+      if (tier === 'JIO' || String(s.variant || '').toUpperCase() === 'JIO' || label.toUpperCase() === 'JIO') {
+        return `<span class="tier-badge tier-jio" title="JIO (Google AI Pro without Argon)">JIO</span>`;
+      }
+      if (tier === 'PRO') {
+        return `<span class="tier-badge tier-pro" title="${escAttr(label || 'Pro')}">PRO</span>`;
+      }
+      if (label) {
+        return `<span class="tier-badge tier-free" title="${escAttr(label)}">${escAttr(label.toUpperCase())}</span>`;
+      }
+      return '';
+    }
 
-    function updateStaticTexts() {{
-      const setEl = (id, val) => {{ const el = document.getElementById(id); if (el) el.innerText = val; }};
+    function exportData() {
+      const accounts = Array.isArray(data.accounts) ? data.accounts : [];
+      const payload = emailMasked
+        ? Object.assign({}, data, { accounts: accounts.map(a => Object.assign({}, a, { email: maskEmailStr(a.email) })) })
+        : data;
+      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `antigravity_usage_${new Date().toISOString().slice(0, 10)}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+    }
+
+    // =========================================
+    // Apple Fluid Physics & Spring Jelly Slider
+    // =========================================
+    function rubberband(overshoot, dimension, constant = 0.52) {
+      return (overshoot * dimension * constant) / (dimension + constant * Math.abs(overshoot));
+    }
+    function projectMomentum(velocityPxPerSec, decelerationRate = 0.992) {
+      return (velocityPxPerSec / 1000) * decelerationRate / (1 - decelerationRate);
+    }
+
+    const sliderRegistry = new Map();
+
+    function createSpringSlider(containerEl, onSelect) {
+      if (!containerEl) return null;
+      const thumb = containerEl.querySelector('.glass-thumb');
+      if (!thumb) return null;
+
+      let x = 0, w = 0, vx = 0, vw = 0, tx = 0, tw = 0;
+      let rafId = 0, lastT = 0, initialized = false;
+      let dragging = false, pointerId = null, grabOffsetX = 0, startClientX = 0, moved = false;
+      let history = [], pressSquash = 0;
+      const STIFFNESS = 430, DAMPING = 28;
+
+      const getButtons = () => Array.from(containerEl.querySelectorAll('.seg-opt'));
+      const measureButton = btn => {
+        const cRect = containerEl.getBoundingClientRect();
+        const bRect = btn.getBoundingClientRect();
+        return { x: bRect.left - cRect.left + containerEl.scrollLeft, w: bRect.width };
+      };
+      const applyThumb = (sx = 1, sy = 1) => {
+        thumb.style.width = `${Math.max(0, w).toFixed(2)}px`;
+        thumb.style.transform = `translate3d(${x.toFixed(2)}px, 0, 0) scaleX(${sx.toFixed(4)}) scaleY(${sy.toFixed(4)})`;
+      };
+
+      function step(now) {
+        if (!lastT) lastT = now;
+        const dt = Math.min(0.032, (now - lastT) / 1000);
+        lastT = now;
+        vx += ((tx - x) * STIFFNESS - vx * DAMPING) * dt;
+        vw += ((tw - w) * STIFFNESS - vw * DAMPING) * dt;
+        x += vx * dt; w += vw * dt;
+        const velStretch = REDUCED_MOTION_MQ.matches ? 0 : Math.min(0.11, Math.abs(vx) / 4200);
+        const sq = Math.max(velStretch, pressSquash);
+        applyThumb(1 + sq, 1 - sq * 0.52);
+        const settled = Math.abs(tx - x) < 0.15 && Math.abs(tw - w) < 0.15 && Math.abs(vx) < 1 && Math.abs(vw) < 1;
+        if (!settled && !dragging) rafId = requestAnimationFrame(step);
+        else { x = tx; w = tw; vx = 0; vw = 0; applyThumb(1, 1); rafId = 0; lastT = 0; }
+      }
+
+      function startSpring() {
+        if (REDUCED_MOTION_MQ.matches) { x = tx; w = tw; vx = 0; vw = 0; applyThumb(1, 1); return; }
+        if (!rafId) { lastT = 0; rafId = requestAnimationFrame(step); }
+      }
+
+      function syncToValue(val, instant = false) {
+        const btns = getButtons();
+        if (!btns.length) return;
+        const targetBtn = btns.find(b => b.dataset.value === String(val)) || btns[0];
+        btns.forEach(b => {
+          const isActive = b === targetBtn;
+          b.classList.toggle('active', isActive);
+          if (b.hasAttribute('aria-selected')) b.setAttribute('aria-selected', isActive ? 'true' : 'false');
+        });
+        const m = measureButton(targetBtn);
+        if (m.w <= 0) return;
+        tx = m.x; tw = m.w;
+        if (!initialized || instant) { x = tx; w = tw; vx = 0; vw = 0; initialized = true; applyThumb(1, 1); }
+        else startSpring();
+      }
+
+      function pickNearestByCenter(cx) {
+        const btns = getButtons();
+        let best = btns[0], bestDist = Infinity;
+        btns.forEach(b => {
+          const m = measureButton(b);
+          const d = Math.abs((m.x + m.w / 2) - cx);
+          if (d < bestDist) { bestDist = d; best = b; }
+        });
+        return best;
+      }
+
+      containerEl.addEventListener('pointerdown', e => {
+        if (e.button !== 0 || !getButtons().length) return;
+        const cRect = containerEl.getBoundingClientRect();
+        const px = e.clientX - cRect.left + containerEl.scrollLeft;
+        dragging = true; moved = false; pointerId = e.pointerId; startClientX = e.clientX;
+        history = [{ t: performance.now(), x: px }];
+        containerEl.classList.add('dragging');
+        if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+        grabOffsetX = (px >= x && px <= x + w) ? (px - x) : (w / 2);
+        pressSquash = REDUCED_MOTION_MQ.matches ? 0 : 0.045;
+        applyThumb(1 + pressSquash, 1 - pressSquash * 0.5);
+        try { containerEl.setPointerCapture(pointerId); } catch (_) {}
+      });
+
+      containerEl.addEventListener('pointermove', e => {
+        if (!dragging || e.pointerId !== pointerId) return;
+        if (Math.abs(e.clientX - startClientX) > 4) moved = true;
+        if (!moved) return;
+        const cRect = containerEl.getBoundingClientRect();
+        const px = e.clientX - cRect.left + containerEl.scrollLeft;
+        const minX = 2.5, maxX = Math.max(minX, containerEl.scrollWidth - w - 2.5);
+        let rawX = px - grabOffsetX;
+        if (rawX < minX) rawX = minX - rubberband(minX - rawX, 60);
+        else if (rawX > maxX) rawX = maxX + rubberband(rawX - maxX, 60);
+        x = rawX;
+        history.push({ t: performance.now(), x: px });
+        if (history.length > 6) history.shift();
+        const liveBtn = pickNearestByCenter(x + w / 2);
+        getButtons().forEach(b => b.classList.toggle('active', b === liveBtn));
+        applyThumb(1.06, 0.965);
+      });
+
+      function endDrag(e) {
+        if (!dragging || (pointerId !== null && e.pointerId !== pointerId)) return;
+        dragging = false; pressSquash = 0; containerEl.classList.remove('dragging');
+        try { containerEl.releasePointerCapture(pointerId); } catch (_) {}
+        pointerId = null;
+        let chosenBtn = null, releaseV = 0;
+        const cRect = containerEl.getBoundingClientRect();
+        if (!moved) {
+          chosenBtn = e.target.closest('.seg-opt') || pickNearestByCenter(e.clientX - cRect.left + containerEl.scrollLeft);
+        } else {
+          if (history.length >= 2) {
+            const f = history[0], l = history[history.length - 1];
+            releaseV = ((l.x - f.x) / Math.max(12, l.t - f.t)) * 1000;
+          }
+          chosenBtn = pickNearestByCenter((x + w / 2) + projectMomentum(releaseV, 0.992) * 0.45);
+        }
+        if (chosenBtn) {
+          const val = chosenBtn.dataset.value;
+          const m = measureButton(chosenBtn);
+          tx = m.x; tw = m.w; vx = Math.max(-1800, Math.min(1800, releaseV));
+          getButtons().forEach(b => {
+            const isActive = b === chosenBtn;
+            b.classList.toggle('active', isActive);
+            if (b.hasAttribute('aria-selected')) b.setAttribute('aria-selected', isActive ? 'true' : 'false');
+          });
+          startSpring();
+          if (typeof onSelect === 'function') onSelect(val, chosenBtn);
+        }
+      }
+
+      containerEl.addEventListener('pointerup', endDrag);
+      containerEl.addEventListener('pointercancel', endDrag);
+      containerEl.addEventListener('keydown', e => {
+        if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+          const btns = getButtons();
+          if (!btns.length) return;
+          const idx = btns.findIndex(b => b.classList.contains('active'));
+          const next = btns[e.key === 'ArrowRight' ? (idx + 1) % btns.length : (idx - 1 + btns.length) % btns.length];
+          if (next) {
+            e.preventDefault(); next.focus(); syncToValue(next.dataset.value);
+            if (typeof onSelect === 'function') onSelect(next.dataset.value, next);
+          }
+        }
+      });
+
+      if (typeof ResizeObserver !== 'undefined') {
+        const ro = new ResizeObserver(() => {
+          const active = containerEl.querySelector('.seg-opt.active');
+          if (active && !dragging) syncToValue(active.dataset.value, true);
+        });
+        ro.observe(containerEl);
+      }
+
+      const api = { syncToValue, el: containerEl, resetInit: () => { initialized = false; } };
+      sliderRegistry.set(containerEl.id, api);
+      return api;
+    }
+
+    function syncAllSlidersInstant() {
+      requestAnimationFrame(() => {
+        sliderRegistry.forEach(s => {
+          const active = s.el.querySelector('.seg-opt.active');
+          if (active) s.syncToValue(active.dataset.value, true);
+        });
+      });
+    }
+
+    function bindGlassSheen() {
+      if (!FINE_POINTER_MQ.matches) return;
+      document.querySelectorAll('.glass-sheen-card').forEach(card => {
+        if (card.dataset.sheenBound) return;
+        card.dataset.sheenBound = '1';
+        card.addEventListener('pointermove', e => {
+          const r = card.getBoundingClientRect();
+          card.style.setProperty('--mx', `${(e.clientX - r.left).toFixed(1)}px`);
+          card.style.setProperty('--my', `${(e.clientY - r.top).toFixed(1)}px`);
+        });
+      });
+    }
+
+    // =========================================
+    // Top-Layer <dialog> Open/Close Fallbacks
+    // =========================================
+    let _supportsDisplayTransition;
+    function canTransitionDisplay() {
+      if (_supportsDisplayTransition !== undefined) return _supportsDisplayTransition;
+      if (!window.CSS?.supports?.('transition-behavior', 'allow-discrete') || !document.body) return false;
+      const probe = document.createElement('div');
+      probe.style.cssText = 'transition: display 1s allow-discrete !important; display: block;';
+      document.body.appendChild(probe); getComputedStyle(probe).display; probe.style.display = 'none';
+      _supportsDisplayTransition = getComputedStyle(probe).display === 'block'; probe.remove();
+      return _supportsDisplayTransition;
+    }
+    function openDialog(id) {
+      const d = document.getElementById(id);
+      if (!d) return;
+      d.removeAttribute('data-closing');
+      if (!d.open && typeof d.showModal === 'function') d.showModal();
+    }
+    async function closeTopLayer(dlg) {
+      if (!dlg || !dlg.open) return;
+      if (!(window.CSS?.supports?.('overlay', 'auto') && canTransitionDisplay())) {
+        dlg.setAttribute('data-closing', '');
+        const anims = dlg.getAnimations ? dlg.getAnimations({ subtree: true }) : [];
+        if (anims.length > 0) await Promise.race([Promise.allSettled(anims.map(a => a.finished)), new Promise(r => setTimeout(r, 400))]);
+        if (!dlg.hasAttribute('data-closing')) return;
+        dlg.removeAttribute('data-closing');
+      }
+      if (typeof dlg.close === 'function') dlg.close();
+    }
+    document.querySelectorAll('dialog.overlay-dialog').forEach(dlg => {
+      dlg.addEventListener('cancel', e => { e.preventDefault(); closeTopLayer(dlg); });
+      if (!('closedBy' in HTMLDialogElement.prototype)) {
+        dlg.addEventListener('click', event => {
+          if (event.target !== dlg) return;
+          const r = dlg.getBoundingClientRect();
+          if (!(r.top <= event.clientY && event.clientY <= r.top + r.height && r.left <= event.clientX && event.clientX <= r.left + r.width)) closeTopLayer(dlg);
+        });
+      }
+    });
+
+    // =========================================
+    // Dual Theme System (light-dark + FOUC-safe)
+    // =========================================
+    const osDarkMQ = window.matchMedia('(prefers-color-scheme: dark)');
+    const getMetaScheme = () => document.querySelector('meta[name="color-scheme"]');
+    const getCurrentStoredScheme = () => { try { return localStorage.getItem('color-scheme'); } catch (_) { return null; } };
+    const getEffectiveScheme = () => {
+      const s = getCurrentStoredScheme();
+      return (s === 'light' || s === 'dark') ? s : (osDarkMQ.matches ? 'dark' : 'light');
+    };
+    function applyThemeUI() {
+      const stored = getCurrentStoredScheme() || 'light dark';
+      const meta = getMetaScheme();
+      if (meta) meta.content = stored;
+      sliderRegistry.get('slider-theme-tri')?.syncToValue(stored);
+      const hint = document.getElementById('theme-system-hint');
+      if (hint) {
+        hint.textContent = t('themeHint')(osDarkMQ.matches ? t('osDark') : t('osLight'));
+      }
+    }
+    function toggleTheme() {
+      const target = getEffectiveScheme() === 'dark' ? 'light' : 'dark';
+      const osScheme = osDarkMQ.matches ? 'dark' : 'light';
+      try {
+        if (target === osScheme) localStorage.removeItem('color-scheme');
+        else localStorage.setItem('color-scheme', target);
+      } catch (_) {
+        const meta = getMetaScheme();
+        if (meta) meta.content = target;
+        return;
+      }
+      applyThemeUI();
+    }
+    function setThemePreference(pref) {
+      try {
+        if (pref === 'light dark') localStorage.removeItem('color-scheme');
+        else localStorage.setItem('color-scheme', pref);
+      } catch (_) {
+        const meta = getMetaScheme();
+        if (meta) meta.content = pref;
+        return;
+      }
+      applyThemeUI();
+    }
+    window.addEventListener('storage', e => { if (e.key === 'color-scheme') applyThemeUI(); });
+    osDarkMQ.addEventListener('change', () => applyThemeUI());
+
+    // =========================================
+    // Concentric Dual Semi-Arc Geometry (210°)
+    // =========================================
+    const ARC_CX = 50, ARC_CY = 46, OUTER_R = 40, INNER_R = 31.2, ARC_START = 195, ARC_END = -15, ARC_SWEEP = 210;
+    function getArcPath(cx, cy, r, sDeg, eDeg) {
+      const s = (sDeg * Math.PI) / 180, e = (eDeg * Math.PI) / 180;
+      const x1 = cx + r * Math.cos(s), y1 = cy - r * Math.sin(s);
+      const x2 = cx + r * Math.cos(e), y2 = cy - r * Math.sin(e);
+      return `M ${x1.toFixed(2)} ${y1.toFixed(2)} A ${r} ${r} 0 ${Math.abs(eDeg - sDeg) > 180 ? 1 : 0} 1 ${x2.toFixed(2)} ${y2.toFixed(2)}`;
+    }
+    const OUTER_ARC_PATH = getArcPath(ARC_CX, ARC_CY, OUTER_R, ARC_START, ARC_END);
+    const INNER_ARC_PATH = getArcPath(ARC_CX, ARC_CY, INNER_R, ARC_START, ARC_END);
+    const OUTER_ARC_LEN = (ARC_SWEEP / 360) * 2 * Math.PI * OUTER_R;
+    const INNER_ARC_LEN = (ARC_SWEEP / 360) * 2 * Math.PI * INNER_R;
+
+    function getArcTickCoords(pct) {
+      const rad = ((ARC_START - (Math.max(0, Math.min(100, Number(pct) || 0)) / 100) * ARC_SWEEP) * Math.PI) / 180;
+      return {
+        x1: (ARC_CX + 35.8 * Math.cos(rad)).toFixed(2), y1: (ARC_CY - 35.8 * Math.sin(rad)).toFixed(2),
+        x2: (ARC_CX + 44.2 * Math.cos(rad)).toFixed(2), y2: (ARC_CY - 44.2 * Math.sin(rad)).toFixed(2),
+      };
+    }
+    function updateAllArcBufferTicks(pct) {
+      const c = getArcTickCoords(pct);
+      document.querySelectorAll('.arc-buffer-tick').forEach(l => {
+        l.setAttribute('x1', c.x1); l.setAttribute('y1', c.y1);
+        l.setAttribute('x2', c.x2); l.setAttribute('y2', c.y2);
+      });
+    }
+
+    function poolStrokeColor(pct, fallbackVar, buf, disabled = false) {
+      if (disabled || pct < 1) return 'var(--status-red)';
+      if (pct <= Math.max(10, buf)) return 'var(--status-red)';
+      if (pct <= Math.max(20, buf + 8)) return 'var(--status-amber)';
+      return fallbackVar;
+    }
+
+    // =========================================
+    // Floating Glass Tooltip
+    // =========================================
+    const tooltip = document.getElementById('floating-tooltip');
+    function showTooltipHtml(event, html) {
+      if (!tooltip) return;
+      tooltip.innerHTML = html;
+      tooltip.style.display = 'block';
+      moveHeatmapTooltip(event);
+    }
+    function moveHeatmapTooltip(event) {
+      if (!tooltip || tooltip.style.display === 'none') return;
+      const pad = 12;
+      const tipWidth = tooltip.offsetWidth || 210;
+      const tipHeight = tooltip.offsetHeight || 160;
+      let left = event.clientX + pad;
+      let top = event.clientY + pad;
+      if (left + tipWidth > window.innerWidth - 10) left = event.clientX - tipWidth - pad;
+      if (left < 10) left = 10;
+      if (top + tipHeight > window.innerHeight - 10) top = event.clientY - tipHeight - pad;
+      if (top < 10) top = 10;
+      tooltip.style.left = left + 'px';
+      tooltip.style.top = top + 'px';
+    }
+    function hideHeatmapTooltip() {
+      if (tooltip) tooltip.style.display = 'none';
+    }
+
+    // =========================================
+    // Static Text Sync (100% Bilingual ZH / EN)
+    // =========================================
+    function updateStaticTexts() {
+      document.documentElement.lang = currentLang === 'zh' ? 'zh-CN' : 'en';
+      const setEl = (id, val) => { const el = document.getElementById(id); if (el) el.innerText = val; };
+      const setTip = (id, val) => {
+        const el = document.getElementById(id);
+        if (el) { el.title = val; el.setAttribute('aria-label', val); }
+      };
 
       setEl('dash-title', t('title'));
-      setEl('dash-subtitle', t('subtitle'));
-      setEl('txt-live', t('live'));
+      setEl('txt-live', isAutoRefreshEnabled ? t('live') : t('paused'));
       setEl('lang-btn-text', t('langBtn'));
+      setTip('theme-toggle-btn', t('themeTip'));
+      setTip('accounts-btn', t('accountsBtn'));
+      setTip('policy-btn', t('policyBtn'));
+      setTip('export-btn', t('export'));
+      setTip('refresh-btn', t('refresh'));
       updateEmailMaskBtn();
-      setEl('txt-policy-btn', t('policyBtn'));
-      setEl('txt-accounts-btn', accountAdminOpen ? t('backToBoard') : t('accountsBtn'));
+      setEl('txt-config-btn', t('configBtn'));
+
+      setEl('lbl-stat-accounts', t('totalAccounts'));
+      setEl('unit-profiles', t('unitProfiles'));
+      setEl('lbl-ready', t('readyCount'));
+      setEl('lbl-exhausted', t('exhaustedCount'));
+      setEl('lbl-buffer', t('lblBuffer'));
+      setEl('lbl-auto-relay-stat', t('lblAutoRelayStat'));
+      setEl('lbl-active-pids', t('activePids'));
+
+      setEl('lbl-stat-5h', t('stat5h'));
+      setEl('lbl-5h-reqs', t('requests'));
+      setEl('lbl-5h-thinking', t('thinking'));
+
+      setEl('lbl-stat-7d', t('stat7d'));
+      setEl('lbl-7d-reqs', t('requests'));
+      setEl('lbl-7d-window', t('rolling7d'));
+
+      setEl('lbl-stat-all', t('statAll'));
+      setEl('lbl-all-reqs', t('allCalls'));
+
       setEl('txt-accounts-title', t('accountsTitle'));
       setEl('txt-accounts-hint', t('accountsHint'));
       setEl('th-admin-acc', t('colAccount'));
@@ -5194,34 +4929,9 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
       setEl('th-admin-login', t('colLogin'));
       setEl('th-admin-region', t('colRegion'));
       setEl('th-admin-board', t('colOnBoard'));
-      setEl('txt-config-btn', t('configBtn'));
-      setEl('txt-refresh', t('refresh'));
-      setEl('txt-export', t('export'));
-
-      setEl('lbl-stat-accounts', t('totalAccounts'));
-      setEl('unit-profiles', t('unitProfiles'));
-      setEl('lbl-ready', t('readyCount'));
-      setEl('lbl-exhausted', t('exhaustedCount'));
-      setEl('lbl-buffer', t('lblBuffer'));
-      setEl('lbl-auto-relay-stat', t('lblAutoRelayStat'));
-
-      setEl('lbl-stat-5h', t('stat5h'));
-      setEl('lbl-5h-reqs', t('requests'));
-      setEl('lbl-5h-thinking', t('thinking'));
-
-      setEl('lbl-stat-7d', t('stat7d'));
-      setEl('lbl-7d-reqs', t('requests'));
-      setEl('lbl-7d-window-desc', t('rolling7dDesc'));
-      setEl('lbl-7d-window', t('rolling7d'));
-
-      setEl('lbl-stat-all', t('statAll'));
-      setEl('lbl-all-reqs', t('allCalls'));
-      setEl('lbl-all-updated', t('updated'));
-
-      document.querySelectorAll('.unit-times').forEach(el => el.innerText = (currentLang === 'zh' ? '次' : ''));
+      setEl('btn-accounts-close', t('close'));
 
       setEl('txt-act-title', t('actTitle'));
-      setEl('btn-tab-all', t('allCombined'));
       setEl('txt-cal-title', t('calTitle'));
       setEl('btn-range-current', t('rangeCurrent'));
       setEl('btn-range-4w', t('range4w'));
@@ -5241,8 +4951,6 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
       setEl('btn-dim-thinking', t('dimThinking'));
 
       setEl('txt-detail-title', t('detailTitle'));
-      setEl('btn-tab-table-all', t('allAccTab'));
-
       setEl('th-acc', t('thAccount'));
       setEl('th-sess', t('thSession'));
       setEl('th-active', t('thLastActive'));
@@ -5253,6 +4961,53 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
       setEl('th-out', t('thOutput'));
       setEl('th-tot', t('thTotal'));
 
+      const tbl = document.getElementById('convos-table');
+      if (tbl) {
+        tbl.style.setProperty('--label-2', t('tblLabelSess'));
+        tbl.style.setProperty('--label-3', t('tblLabelActive'));
+        tbl.style.setProperty('--label-4', t('tblLabelReqs'));
+        tbl.style.setProperty('--label-5', t('tblLabelPrompt'));
+        tbl.style.setProperty('--label-6', t('tblLabelCached'));
+        tbl.style.setProperty('--label-7', t('tblLabelThink'));
+        tbl.style.setProperty('--label-8', t('tblLabelOut'));
+        tbl.style.setProperty('--label-9', t('tblLabelTot'));
+      }
+
+      setEl('txt-config-modal-title', t('configModalTitle'));
+      setEl('lbl-cfg-buffer', t('lblCfgBuffer'));
+      setEl('desc-cfg-buffer', t('descCfgBuffer'));
+      setEl('lbl-cfg-auto-relay', t('lblCfgAutoRelay'));
+      setEl('desc-cfg-auto-relay', t('descCfgAutoRelay'));
+      setEl('lbl-cfg-fallback', t('lblCfgFallback'));
+      setEl('opt-pause', t('optPause'));
+      setEl('opt-burn', t('optBurn'));
+      setEl('lbl-cfg-theme', t('lblCfgTheme'));
+      setEl('desc-cfg-theme', t('descCfgTheme'));
+      setEl('opt-theme-auto', t('themeAuto'));
+      setEl('opt-theme-light', t('themeLight'));
+      setEl('opt-theme-dark', t('themeDark'));
+      setEl('txt-cfg-saved', t('configSavedToast'));
+      setEl('btn-cfg-cancel', t('cancel'));
+      setEl('btn-cfg-save', t('btnSaveConfig'));
+
+      setEl('txt-policy-modal-title', t('policyModalTitle'));
+      setEl('btn-policy-close', t('close'));
+      const policyBody = document.getElementById('policy-body-content');
+      if (policyBody) {
+        policyBody.innerHTML = `
+          <p class="field-desc">${t('policyIntro')}</p>
+          <div class="timeline">
+            ${t('policyPhases').map(([phase, heading, desc]) => `
+              <div class="tl-item">
+                <span class="tl-dot" aria-hidden="true"></span>
+                <div class="tl-title"><span class="tl-phase">${phase}</span>${heading}</div>
+                <p class="tl-desc">${desc}</p>
+              </div>
+            `).join('')}
+          </div>
+        `;
+      }
+
       setEl('txt-relay-modal-title', t('relayModalTitle'));
       setEl('lbl-relay-from', t('relayFromLabel'));
       setEl('lbl-relay-convo', t('relayConvoLabel'));
@@ -5262,1562 +5017,651 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
       setEl('relay-anim-src-sub', t('relayAnimSrcSub'));
       setEl('relay-anim-dst-sub', t('relayAnimDstSub'));
       setEl('relay-beam-msg', t('relayAnimMsgReady'));
+      setEl('btn-copy-text', t('copyText'));
+    }
 
-      setEl('txt-policy-modal-title', t('policyModalTitle'));
-      setEl('txt-config-modal-title', t('configModalTitle'));
-      setEl('lbl-cfg-buffer', t('lblCfgBuffer'));
-      setEl('desc-cfg-buffer', t('descCfgBuffer'));
-      setEl('lbl-cfg-auto-relay', t('lblCfgAutoRelay'));
-      setEl('desc-cfg-auto-relay', t('descCfgAutoRelay'));
-      setEl('lbl-cfg-fallback', t('lblCfgFallback'));
-      setEl('opt-pause', t('optPause'));
-      setEl('opt-burn', t('optBurn'));
-      setEl('btn-cfg-save', t('btnSaveConfig'));
-    }}
-
-    function toggleLang() {{
+    function toggleLang() {
       currentLang = (currentLang === 'zh' ? 'en' : 'zh');
-      localStorage.setItem('agy_dashboard_lang', currentLang);
+      try { localStorage.setItem('agy_dashboard_lang', currentLang); } catch (_) {}
       updateStaticTexts();
+      applyThemeUI();
       initDashboard();
       updateCountdowns();
-    }}
+      syncAllSlidersInstant();
+    }
 
-    function formatNumber(num) {{
-      return (num || 0).toLocaleString();
-    }}
-
-    function escAttr(str) {{
-      return String(str || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-    }}
-
-    function renderTierBadge(sub) {{
-      const s = sub || {{}};
-      const tier = (s.tier || '').toUpperCase();
-      const label = String(s.label || '');
-      const mult = String(s.multiplier || '');
-      if (tier === 'ULTRA') {{
-        const is5x = (mult === '5x' || label.toLowerCase().includes('5x'));
-        const cls = is5x ? 'tier-ultra-5x' : 'tier-ultra-20x';
-        const text = is5x ? '⚡ ULTRA 5x' : '⚡ ULTRA 20x';
-        return `<span class="tier-badge ${{cls}}" title="${{escAttr(label || text)}}">${{text}}</span>`;
-      }}
-      if (tier === 'JIO' || String(s.variant || '').toUpperCase() === 'JIO' || label.toUpperCase() === 'JIO') {{
-        return `<span class="tier-badge tier-jio" title="JIO (Google AI Pro without Argon)">JIO</span>`;
-      }}
-      if (tier === 'PRO') {{
-        return `<span class="tier-badge tier-pro" title="${{escAttr(label || 'Pro')}}">PRO</span>`;
-      }}
-      if (label) {{
-        return `<span class="tier-badge tier-free" title="${{escAttr(label)}}">${{escAttr(label.toUpperCase())}}</span>`;
-      }}
-      return '';
-    }}
-
-    function exportData() {{
-      const payload = emailMasked
-        ? Object.assign({{}}, data, {{ accounts: (data.accounts || []).map(a => Object.assign({{}}, a, {{ email: maskEmailStr(a.email) }})) }})
-        : data;
-      const blob = new Blob([JSON.stringify(payload, null, 2)], {{ type: 'application/json' }});
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `antigravity_usage_${{new Date().toISOString().slice(0, 10)}}.json`;
-      a.click();
-    }}
-
-    // ==========================================
-    // Combined Activity & Trend Controllers
-    // ==========================================
+    // =========================================
+    // Dashboard State & Initialization
+    // =========================================
     let currentAccount = 'all';
     let currentTableAccount = 'all';
+    let currentTrendDimension = 'total';
     let currentTrendRange = 'sep';
     let currentTrendScale = 'linear';
     let currentHeatmapRange = 'all';
+    let tableExpanded = false;
+    let isAutoRefreshEnabled = true;
 
-    function initDashboard() {{
+    const MODEL_COLORS = {
+      'Gemini 4 Neon': 'var(--series-neon)',
+      'Gemini 4 Carbon': 'var(--series-carbon)',
+      'Gemini 4 Argon': 'var(--series-argon)',
+      'Gemini Helium': '#f472b6',
+      'Gemini 4 Hydrogen': 'var(--series-hydrogen)',
+      'Gemini 3.8 Flash': 'var(--series-flash)',
+      'Claude Models': 'var(--series-claude)',
+      'Gemini Pro': 'var(--series-pro)',
+      'GPT Models': 'var(--series-gpt)',
+      'Other': 'var(--series-other)'
+    };
+
+    function buildSmoothPathForModel(pts, modelName) {
+      if (!pts || !pts.length) return '';
+      if (pts.length === 1) return `M ${pts[0].x} ${pts[0].yModels[modelName]}`;
+      let path = `M ${pts[0].x} ${pts[0].yModels[modelName]}`;
+      for (let i = 0; i < pts.length - 1; i++) {
+        const p0 = pts[i], p1 = pts[i + 1];
+        const cpX = (p0.x + p1.x) / 2;
+        path += ` C ${cpX} ${p0.yModels[modelName]}, ${cpX} ${p1.yModels[modelName]}, ${p1.x} ${p1.yModels[modelName]}`;
+      }
+      return path;
+    }
+
+    function renderPoolCol(label, poolCfg, baseColorVar, softColorVar, buf, stateFlags) {
+      const tick = getArcTickCoords(buf);
+      const { isNotAuth, isRegion, isVerificationRequired, isTokenExpired, oqAvailable, isClaude } = stateFlags;
+
+      if (!poolCfg) {
+        return `
+          <div class="gauge-pool is-empty">
+            <div class="gauge-visual">
+              <svg viewBox="0 0 100 62" class="gauge-svg" aria-hidden="true">
+                <path class="gauge-track-outer" d="${OUTER_ARC_PATH}" />
+                <path class="gauge-track-inner" d="${INNER_ARC_PATH}" />
+              </svg>
+              <div class="gauge-center">
+                <div class="gauge-val val-muted">—</div>
+                <div class="gauge-sub">${t('notIncluded')}</div>
+              </div>
+            </div>
+            <div class="pool-meta-line">
+              <span class="pool-dot" style="background:var(--text-muted);opacity:0.4"></span>
+              <span class="pool-name" style="color:var(--text-muted)">${escAttr(label)}</span>
+              <span class="pool-sep">·</span>
+              <span class="pool-cd">—</span>
+            </div>
+          </div>
+        `;
+      }
+
+      const { has5h, pctWk, wkResetTs, isWkExhausted, pct5h, h5ResetTs, show5hAsDisabled } = poolCfg;
+      const wkInt = Math.round(pctWk);
+      const h5Int = Math.round(pct5h);
+      const isAccountBlocked = isNotAuth || isRegion || isVerificationRequired || isTokenExpired || !oqAvailable;
+
+      let outerPct = 0, innerPct = wkInt, outerDisabled = false, outerColor = baseColorVar, innerColor = softColorVar, showTick = false;
+      let centerValHtml = '', centerSubHtml = '', footerCdHtml = '', tooltipRows = '';
+
+      if (isAccountBlocked) {
+        outerPct = 0; innerPct = 0; outerDisabled = true;
+        const shortText = isVerificationRequired ? t('verifyShort')
+          : (isRegion ? t('regionYes')
+          : (isTokenExpired ? t('statusExpired')
+          : (isNotAuth ? t('statusNotAuth') : t('pendingAuth'))));
+        const tone = isVerificationRequired || isRegion ? 'amber' : (isTokenExpired ? 'red' : 'muted');
+        centerValHtml = `<span class="val-${tone}">${isVerificationRequired || isRegion || isTokenExpired ? '!' : '—'}</span>`;
+        centerSubHtml = `<span class="${tone === 'muted' ? '' : 'text-' + tone}">${escAttr(shortText)}</span>`;
+        footerCdHtml = `<span class="pool-cd ${tone === 'muted' ? '' : 'text-' + tone}">${isVerificationRequired ? t('pausedShort') : escAttr(shortText)}</span>`;
+        tooltipRows = `<div class="tt-row"><span>${t('statusLbl')}</span><strong>${isVerificationRequired ? 'VALIDATION_REQUIRED' : escAttr(shortText)}</strong></div>`;
+      } else if (has5h) {
+        showTick = true;
+        outerDisabled = show5hAsDisabled;
+        outerPct = show5hAsDisabled ? 0 : h5Int;
+        outerColor = poolStrokeColor(outerPct, baseColorVar, buf, show5hAsDisabled);
+        innerColor = isWkExhausted ? 'var(--status-red)' : (wkInt <= 20 ? 'var(--status-amber)' : softColorVar);
+        const valClass = show5hAsDisabled || outerPct <= Math.max(10, buf) ? 'val-red' : (outerPct <= Math.max(20, buf + 8) ? 'val-amber' : '');
+        const subClass = isWkExhausted ? 'text-red' : (wkInt <= 20 ? 'text-amber' : '');
+        centerValHtml = `<span class="${valClass}">${outerPct}<span class="gauge-unit">%</span></span>`;
+        centerSubHtml = `<span class="${subClass}">7D ${wkInt}%</span>`;
+
+        const status5hText = show5hAsDisabled ? t('disabledStatus') : `${outerPct}%`;
+        if (show5hAsDisabled) {
+          footerCdHtml = `<span class="pool-cd text-red">${t('disabledStatus')}</span>`;
+        } else if (h5ResetTs && outerPct < 100) {
+          footerCdHtml = `<strong class="pool-cd countdown-time" data-reset-ts="${h5ResetTs}">...</strong>`;
+        } else {
+          footerCdHtml = `<span class="pool-cd">${t('ready100Short')}</span>`;
+        }
+        tooltipRows = `
+          <div class="tt-row"><span>${t('rem5h')}</span><strong>${escAttr(status5hText)}</strong></div>
+          <div class="tt-row"><span>${t('reset5h')}</span><strong>${show5hAsDisabled ? t('disabledStatus') : (h5ResetTs && outerPct < 100 ? escAttr(formatExactTime(h5ResetTs)) : t('ready100Short'))}</strong></div>
+          <div class="tt-row"><span>${t('rem7d')}</span><strong>${wkInt}%</strong></div>
+          <div class="tt-row"><span>${t('reset7d')}</span><strong>${wkResetTs && wkInt < 100 ? escAttr(formatExactTime(wkResetTs)) : t('ready100Short')}</strong></div>
+        `;
+      } else {
+        outerPct = wkInt; innerPct = 0;
+        outerColor = poolStrokeColor(wkInt, baseColorVar, buf, isWkExhausted);
+        const valClass = isWkExhausted || wkInt <= 10 ? 'val-red' : (wkInt <= 20 ? 'val-amber' : '');
+        centerValHtml = `<span class="${valClass}">${wkInt}<span class="gauge-unit">%</span></span>`;
+        centerSubHtml = `<span>${t('only7d')}</span>`;
+        footerCdHtml = (wkResetTs && wkInt < 100)
+          ? `<strong class="pool-cd countdown-time" data-reset-ts="${wkResetTs}">...</strong>`
+          : `<span class="pool-cd">${t('ready100Short')}</span>`;
+        tooltipRows = `
+          <div class="tt-row"><span>${t('rem7d')}</span><strong>${wkInt}%</strong></div>
+          <div class="tt-row"><span>${t('reset7d')}</span><strong>${wkResetTs && wkInt < 100 ? escAttr(formatExactTime(wkResetTs)) : t('ready100Short')}</strong></div>
+        `;
+      }
+
+      const outerDraw = isAccountBlocked || outerDisabled ? 0 : Math.max(0, Math.min(100, outerPct));
+      const innerDraw = isAccountBlocked ? 0 : Math.max(0, Math.min(100, innerPct));
+      const outerOffset = OUTER_ARC_LEN - (outerDraw / 100) * OUTER_ARC_LEN;
+      const innerOffset = INNER_ARC_LEN - (innerDraw / 100) * INNER_ARC_LEN;
+      const tipHtml = `<div class="tt-title">${escAttr(label)}</div>${tooltipRows}`;
+
+      return `
+        <div class="gauge-pool"
+             onmouseenter='showTooltipHtml(event, ${JSON.stringify(tipHtml)})'
+             onmousemove="moveHeatmapTooltip(event)" onmouseleave="hideHeatmapTooltip()">
+          <div class="gauge-visual">
+            <svg viewBox="0 0 100 62" class="gauge-svg" aria-hidden="true">
+              <path class="gauge-track-outer" d="${OUTER_ARC_PATH}" />
+              <path class="arc-outer" d="${OUTER_ARC_PATH}"
+                    style="stroke:${outerColor};stroke-dasharray:${OUTER_ARC_LEN.toFixed(2)};stroke-dashoffset:${outerOffset.toFixed(2)};opacity:${outerDraw <= 0 ? 0 : 1};" />
+              <path class="gauge-track-inner" d="${INNER_ARC_PATH}" />
+              <path class="arc-inner" d="${INNER_ARC_PATH}"
+                    style="stroke:${innerColor};stroke-dasharray:${INNER_ARC_LEN.toFixed(2)};stroke-dashoffset:${innerOffset.toFixed(2)};opacity:${innerDraw <= 0 ? 0 : 1};" />
+              ${showTick ? `<line class="arc-buffer-tick" x1="${tick.x1}" y1="${tick.y1}" x2="${tick.x2}" y2="${tick.y2}" />` : ''}
+            </svg>
+            <div class="gauge-center">
+              <div class="gauge-val">${centerValHtml}</div>
+              <div class="gauge-sub">${centerSubHtml}</div>
+            </div>
+          </div>
+          <div class="pool-meta-line">
+            <span class="pool-dot" style="background:${baseColorVar}"></span>
+            <span class="pool-name">${escAttr(label)}</span>
+            <span class="pool-sep">·</span>
+            ${footerCdHtml}
+          </div>
+        </div>
+      `;
+    }
+
+    function initDashboard() {
       updateStaticTexts();
-      document.getElementById('gen-time').innerText = data.generated_at;
+      const accounts = Array.isArray(data.accounts) ? data.accounts : [];
+      const totals = data.totals || {};
+      const stats5h = totals.stats_5h || {};
+      const stats7d = totals.stats_7d || {};
+      const statsAll = totals.stats_all || {};
+      const cfg = data.config || {};
+      const bufPct = cfg.min_buffer_pct !== undefined ? Number(cfg.min_buffer_pct) : 5.0;
 
-      // Update totals
-      const boardAccounts = data.accounts.filter(acc => acc.show_on_dashboard !== false);
-      document.getElementById('total-accounts').innerHTML = `${{boardAccounts.length}} <span class="stat-unit">${{t('unitProfiles')}}</span>`;
-      document.getElementById('usable-count').innerText = data.totals.usable_accounts || 0;
-      document.getElementById('exhausted-count').innerText = data.totals.exhausted_accounts || 0;
-      if (document.getElementById('buffer-pct')) {{
-        document.getElementById('buffer-pct').innerText = `${{data.config ? (data.config.min_buffer_pct || 0) : 0}}%`;
-      }}
-      if (document.getElementById('auto-relay-stat')) {{
-        const isAuto = data.config ? (data.config.auto_relay !== false) : true;
-        const autoEl = document.getElementById('auto-relay-stat');
+      document.documentElement.style.setProperty('--buffer-pct', `${bufPct}%`);
+      const genEl = document.getElementById('gen-time');
+      if (genEl) genEl.innerText = data.generated_at || '-';
+
+      const boardAccounts = accounts.filter(acc => acc && acc.show_on_dashboard !== false);
+      const setTxt = (id, v) => { const el = document.getElementById(id); if (el) el.innerText = v; };
+      setTxt('total-accounts', boardAccounts.length);
+      setTxt('usable-count', totals.usable_accounts || 0);
+      setTxt('exhausted-count', totals.exhausted_accounts || 0);
+      setTxt('buffer-pct', `${bufPct}%`);
+      const autoEl = document.getElementById('auto-relay-stat');
+      if (autoEl) {
+        const isAuto = cfg.auto_relay !== false;
         autoEl.innerText = isAuto ? t('statusOn') : t('statusOff');
-        autoEl.style.color = isAuto ? 'var(--accent-green)' : 'var(--accent-amber)';
-      }}
+        autoEl.style.color = isAuto ? 'var(--status-green)' : 'var(--status-amber)';
+      }
+      const activePidsCount = boardAccounts.reduce((sum, a) => sum + (Array.isArray(a.active_pids) ? a.active_pids.length : 0), 0);
+      setTxt('active-pids-count', activePidsCount);
 
-      const activePidsCount = boardAccounts.reduce((sum, a) => sum + (a.active_pids ? a.active_pids.length : 0), 0);
-      const activePidsEl = document.getElementById('active-pids-count');
-      if (activePidsEl) {{
-        activePidsEl.innerText = activePidsCount;
-      }}
-
-      document.getElementById('total-5h-tokens').innerHTML = `${{formatNumber(data.totals.stats_5h.total_tokens)}} <span class="stat-unit">Tokens</span>`;
-      document.getElementById('total-5h-reqs').innerText = formatNumber(data.totals.stats_5h.requests);
-      document.getElementById('total-5h-thinking').innerText = formatNumber(data.totals.stats_5h.thinking_tokens);
-
-      document.getElementById('total-7d-tokens').innerHTML = `${{formatNumber(data.totals.stats_7d.total_tokens)}} <span class="stat-unit">Tokens</span>`;
-      document.getElementById('total-7d-reqs').innerText = formatNumber(data.totals.stats_7d.requests);
-
-      document.getElementById('total-all-tokens').innerHTML = `${{formatNumber(data.totals.stats_all.total_tokens)}} <span class="stat-unit">Tokens</span>`;
-      document.getElementById('total-all-reqs').innerText = formatNumber(data.totals.stats_all.requests);
-
-      // Render Accounts Grid
-      const container = document.getElementById('accounts-container');
-      container.innerHTML = '';
-
-      boardAccounts.forEach(acc => {{
-        const usability = acc.usability || {{}};
-        let isExhausted = usability.code === 'WEEKLY_EXHAUSTED';
-        const oq = acc.official_quota || {{}};
-        const gGroup = (oq.groups && oq.groups.gemini) ? oq.groups.gemini : null;
-        const cGroup = (oq.groups && oq.groups.claude_gpt) ? oq.groups.claude_gpt : null;
-
-        const g5h = gGroup && gGroup.buckets ? gGroup.buckets['gemini-5h'] : null;
-        const gWk = gGroup && gGroup.buckets ? gGroup.buckets['gemini-weekly'] : null;
-        const cWk = cGroup && cGroup.buckets ? cGroup.buckets['3p-weekly'] : null;
-        const c5h = cGroup && cGroup.buckets ? cGroup.buckets['3p-5h'] : null;
-
-        // Calculate max daily token for sparkline scale
-        const dailyVals = Object.values(acc.daily_stats || {{}}).map(d => d.total_tokens);
-        const maxDaily = Math.max(...dailyVals, 1000);
-
-        let sparklineBars = '';
-        Object.entries(acc.daily_stats || {{}}).forEach(([dStr, dStat]) => {{
-          const heightPct = Math.max(4, Math.round((dStat.total_tokens / maxDaily) * 100));
-          const dayLabel = dStr.slice(5); // MM-DD
-          sparklineBars += `
-            <div class="bar-col" title="${{dStr}}: ${{formatNumber(dStat.total_tokens)}} Tokens (${{dStat.requests}}${{t('unitTimes')}})">
-              <div class="bar" style="height: ${{heightPct}}%"></div>
-              <div class="bar-date">${{dayLabel}}</div>
-            </div>
-          `;
-        }});
-
-        const isNotAuth = !acc.auth || !acc.auth.is_valid || usability.code === 'NOT_AUTH';
-        const isRegion = usability.code === 'REGION_PENDING';
-        const isVerificationRequired = usability.code === 'VERIFICATION_REQUIRED';
-        const isTokenExpired = usability.code === 'TOKEN_EXPIRED';
-        const isAccountDisabled = isNotAuth || isRegion || isTokenExpired || isVerificationRequired;
-
-        // Gemini Weekly Limit Remaining (ROW 1: WEEKLY)
-        const pctWk = isNotAuth ? 0 : (gWk ? gWk.remainingPct : 100);
-        const pctWkInt = Math.round(pctWk);
-        const barWkClass = pctWkInt <= 10 ? 'bar-exhausted' : (pctWkInt <= 25 ? 'bar-warning' : '');
-        const pctWkClass = pctWkInt <= 10 ? 'pct-exhausted' : (pctWkInt <= 25 ? 'pct-warning' : '');
-
-        // Gemini 5H Limit Remaining (ROW 2: 5H)
-        const is5hDisabled = g5h && g5h.disabled;
-        const pct5h = isNotAuth ? 0 : (g5h ? g5h.remainingPct : 100);
-        const pct5hInt = Math.round(pct5h);
-
-        // 5H bar: also treat as empty when weekly quota is ~0% (< 1%).
-        // API may return tiny non-zero fractions (e.g. 0.003) when practically exhausted.
-        const isWklyNearZero = gWk && gWk.remainingPct < 1;
-        if (isWklyNearZero) isExhausted = true;
-        const show5hAsDisabled = is5hDisabled || isWklyNearZero;
-        const bar5hClass = show5hAsDisabled ? 'bar-exhausted' : (pct5hInt <= 10 ? 'bar-exhausted' : (pct5hInt <= 25 ? 'bar-warning' : ''));
-        const pct5hClass = show5hAsDisabled ? 'pct-exhausted' : (pct5hInt <= 10 ? 'pct-exhausted' : (pct5hInt <= 25 ? 'pct-warning' : ''));
-
-        // Claude & GPT Weekly Limit Remaining (ROW 1: WEEKLY)
-        // Use < 1% threshold (not strict === 0) for near-zero fractions
-        const isClaudeWkExhausted = cWk && cWk.remainingPct < 1;
-        const pctClaudeWk = isNotAuth ? 0 : (cWk ? cWk.remainingPct : 100);
-        const pctClaudeWkInt = Math.round(pctClaudeWk);
-
-        // Claude & GPT 5H Limit Remaining (ROW 2: 5H)
-        const isClaude5hDisabled = c5h && c5h.disabled;
-        const pctClaude5h = isNotAuth ? 0 : (c5h ? c5h.remainingPct : 100);
-        const pctClaude5hInt = Math.round(pctClaude5h);
-
-        // Claude 5H bar: also treat as disabled/exhausted when Claude weekly quota is ~0% (< 1%).
-        const showClaude5hAsDisabled = isClaude5hDisabled || isClaudeWkExhausted;
-        const barClaude5hClass = showClaude5hAsDisabled ? 'bar-exhausted' : (pctClaude5hInt <= 10 ? 'bar-exhausted' : (pctClaude5hInt <= 25 ? 'bar-warning' : ''));
-        const pctClaude5hClass = showClaude5hAsDisabled ? 'pct-exhausted' : (pctClaude5hInt <= 10 ? 'pct-exhausted' : (pctClaude5hInt <= 25 ? 'pct-warning' : ''));
-
-        // Status tag label localization (Weekly first, 5H second)
-        let statusLabel = usability.label || t('statusReady');
-        if (usability.code === 'NOT_AUTH') statusLabel = t('statusNotAuth');
-        else if (usability.code === 'REGION_PENDING') statusLabel = t('statusRegion');
-        else if (isVerificationRequired) statusLabel = t('statusVerification');
-        else if (usability.code === 'WEEKLY_EXHAUSTED' || isWklyNearZero) {{
-          // Both Gemini + Claude/GPT exhausted → generic; only Gemini → Gemini-specific.
-          // Near-zero weekly (e.g. 0.37%) rounds to 0% and must not stay "可用".
-          const bothExhausted = isWklyNearZero && isClaudeWkExhausted;
-          statusLabel = bothExhausted ? t('statusExhaustedBoth') : t('statusExhaustedGemini');
-        }}
-        else if (usability.code === 'CLAUDE_EXHAUSTED') statusLabel = t('statusClaudeEx');
-        else if (usability.code === 'COOLDOWN_5H') {{
-          if (show5hAsDisabled) statusLabel = t('disabledStatus');
-          else statusLabel = `${{t('statusCooldown')}} (${{pct5hInt}}%)`;
-        }}
-        else if (usability.code === 'READY' || usability.code === 'LOW_WEEKLY') {{
-          const wkLabel = t('labelWeekly') || '周';
-          if (pctWkInt < 100 || (g5h && pct5hInt < 100)) {{
-            statusLabel = g5h
-              ? `${{t('statusReady')}} (${{wkLabel}}: ${{pctWkInt}}% | 5H: ${{pct5hInt}}%)`
-              : `${{t('statusReady')}} (${{wkLabel}}: ${{pctWkInt}}%)`;
-          }} else {{
-            statusLabel = t('statusReady100');
-          }}
-        }}
-
-        const tokenExpInfo = (acc.token_expiry || (acc.auth || {{}}).expiry_info) || {{}};
-        const isTokenExpiringSoon = tokenExpInfo.state === 'expiring_soon';
-
-        // Only show status badge for anomaly states; hide when account is fully healthy (READY with no warnings)
-        const isAnomalyState = usability.code !== 'READY' || pctWkInt < 20 || pct5hInt < 20 || isTokenExpiringSoon;
-
-        let badgeClass = usability.badge_class || 'status-ready';
-        if (isTokenExpiringSoon && usability.code === 'READY') {{
-          badgeClass = 'status-warning';
-          statusLabel = `${{t('statusExpiringSoon')}} (${{tokenExpInfo.days_remaining}}d)`;
-        }} else if (!isAccountDisabled && !isExhausted) {{
-          if (pctWkInt <= 10 || pct5hInt <= 10) {{
-            badgeClass = 'status-exhausted';
-          }} else if (usability.code === 'LOW_WEEKLY' || pctWkInt <= 25 || pct5hInt <= 25) {{
-            badgeClass = 'status-warning';
-          }}
-        }}
-
-        // 1. Gemini Weekly Capsule (ROW 1: WEEKLY)
-        let fillWkClass = 'fill-green';
-        let trackWkClass = 'track-green';
-        if (isAccountDisabled) {{
-          fillWkClass = 'fill-disabled';
-          trackWkClass = 'track-disabled';
-        }} else if (pctWkInt <= 10) {{
-          fillWkClass = 'fill-red';
-          trackWkClass = 'track-red';
-        }} else if (pctWkInt <= 25) {{
-          fillWkClass = 'fill-yellow';
-          trackWkClass = 'track-yellow';
-        }}
-
-        const cdWkCapsuleHtml = isRegion ? `
-          <span>${{t('statusRegion')}}</span>
-        ` : (isVerificationRequired ? `
-          <span>${{t('statusVerification')}}</span>
-        ` : (isNotAuth ? `
-          <span>${{t('statusNotAuth')}}</span>
-        ` : (isTokenExpired ? `
-          <span>${{t('relayDisabledExpired')}}</span>
-        ` : ((gWk && gWk.resetTs && pctWkInt < 100) ? `
-          <span>⏳</span> <strong class="countdown-time mono" data-reset-ts="${{gWk.resetTs || 0}}">...</strong>
-        ` : `
-          <span style="color:#10b981">✓</span> <span>${{oq.available ? t('ready100Short') : t('pendingAuth')}}</span>
-        `))));
-
-        // 2. Gemini 5H Capsule (ROW 2: 5H)
-        let fill5hClass = 'fill-green';
-        let track5hClass = 'track-green';
-        if (isAccountDisabled) {{
-          fill5hClass = 'fill-disabled';
-          track5hClass = 'track-disabled';
-        }} else if (show5hAsDisabled) {{
-          // Weekly quota exhausted → show red (not gray) to signal exhaustion, not "not authenticated"
-          fill5hClass = 'fill-red';
-          track5hClass = 'track-red';
-        }} else if (pct5hInt <= 10) {{
-          fill5hClass = 'fill-red';
-          track5hClass = 'track-red';
-        }} else if (pct5hInt <= 25) {{
-          fill5hClass = 'fill-yellow';
-          track5hClass = 'track-yellow';
-        }}
-
-        const cd5hCapsuleHtml = isRegion ? `
-          <span>${{t('statusRegion')}}</span>
-        ` : (isVerificationRequired ? `
-          <span>${{t('statusVerification')}}</span>
-        ` : (isNotAuth ? `
-          <span>${{t('statusNotAuth')}}</span>
-        ` : (isTokenExpired ? `
-          <span>${{t('relayDisabledExpired')}}</span>
-        ` : (show5hAsDisabled ? `
-          <span>🚫</span> <span>${{t('disabledStatus')}}</span>
-        ` : (g5h && g5h.resetTs && pct5hInt < 100 ? `
-          <span>⏳</span> <strong class="countdown-time mono" data-reset-ts="${{g5h.resetTs || 0}}">...</strong>
-        ` : `
-          <span style="color:#10b981">✓</span> <span>${{oq.available ? t('ready100Short') : t('pendingAuth')}}</span>
-        `)))));
-
-        // 3. Claude & GPT Weekly Capsule (ROW 1: WEEKLY)
-        let fillClaudeWkClass = 'fill-green';
-        let trackClaudeWkClass = 'track-green';
-        if (isAccountDisabled) {{
-          fillClaudeWkClass = 'fill-disabled';
-          trackClaudeWkClass = 'track-disabled';
-        }} else if (isClaudeWkExhausted || pctClaudeWkInt <= 10) {{
-          fillClaudeWkClass = 'fill-red';
-          trackClaudeWkClass = 'track-red';
-        }} else if (pctClaudeWkInt <= 25) {{
-          fillClaudeWkClass = 'fill-yellow';
-          trackClaudeWkClass = 'track-yellow';
-        }} else if (!oq.available) {{
-          fillClaudeWkClass = 'fill-disabled';
-          trackClaudeWkClass = 'track-disabled';
-        }}
-
-        const cdClaudeWkCapsuleHtml = isRegion ? `
-          <span>${{t('statusRegion')}}</span>
-        ` : (isVerificationRequired ? `
-          <span>${{t('statusVerification')}}</span>
-        ` : (isNotAuth ? `
-          <span>${{t('statusNotAuth')}}</span>
-        ` : (isTokenExpired ? `
-          <span>${{t('relayDisabledExpired')}}</span>
-        ` : (isClaudeWkExhausted ? `
-          <span>⏳</span> <strong class="countdown-time mono" style="color:#fb7185" data-reset-ts="${{cWk ? cWk.resetTs : 0}}">...</strong>
-        ` : (!isClaudeWkExhausted && cWk && cWk.resetTs && pctClaudeWkInt < 100 ? `
-          <span>⏳</span> <strong class="countdown-time mono" data-reset-ts="${{cWk.resetTs || 0}}">...</strong>
-        ` : `
-          <span style="color:${{oq.available ? '#10b981' : 'var(--text-muted)'}}">✓</span> <span>${{oq.available ? t('ready100Short') : t('needLogin')}}</span>
-        `)))));
-
-        // 4. Claude & GPT 5H Capsule (ROW 2: 5H)
-        let fillClaude5hClass = 'fill-green';
-        let trackClaude5hClass = 'track-green';
-        if (isAccountDisabled) {{
-          fillClaude5hClass = 'fill-disabled';
-          trackClaude5hClass = 'track-disabled';
-        }} else if (showClaude5hAsDisabled) {{
-          // Weekly quota exhausted or 5h disabled → show red (not gray) to signal exhaustion, not "not authenticated"
-          fillClaude5hClass = 'fill-red';
-          trackClaude5hClass = 'track-red';
-        }} else if (pctClaude5hInt <= 10) {{
-          fillClaude5hClass = 'fill-red';
-          trackClaude5hClass = 'track-red';
-        }} else if (pctClaude5hInt <= 25) {{
-          fillClaude5hClass = 'fill-yellow';
-          trackClaude5hClass = 'track-yellow';
-        }} else if (!oq.available) {{
-          fillClaude5hClass = 'fill-disabled';
-          trackClaude5hClass = 'track-disabled';
-        }}
-
-        const cdClaude5hCapsuleHtml = isRegion ? `
-          <span>${{t('statusRegion')}}</span>
-        ` : (isVerificationRequired ? `
-          <span>${{t('statusVerification')}}</span>
-        ` : (isNotAuth ? `
-          <span>${{t('statusNotAuth')}}</span>
-        ` : (isTokenExpired ? `
-          <span>${{t('relayDisabledExpired')}}</span>
-        ` : (showClaude5hAsDisabled ? `
-          <span>🚫</span> <span>${{t('disabledStatus')}}</span>
-        ` : (c5h && c5h.resetTs && pctClaude5hInt < 100 ? `
-          <span>⏳</span> <strong class="countdown-time mono" data-reset-ts="${{c5h.resetTs || 0}}">...</strong>
-        ` : `
-          <span style="color:${{oq.available ? '#10b981' : 'var(--text-muted)'}}">✓</span> <span>${{oq.available ? t('ready100Short') : t('needLogin')}}</span>
-        `)))));
-
-        // PID label localization
-        let pidText = t('pidIdle');
-        if (acc.active_pids && acc.active_pids.length > 1) {{
-          pidText = `${{t('pidRunning')}} (${{acc.active_pids.length}})`;
-        }} else if (acc.active_pids && acc.active_pids.length === 1) {{
-          pidText = `${{t('pidSingle')}} ${{acc.active_pids[0]}}`;
-        }}
-
-        let canInitiateRelay = true;
-        let relayDisabledReason = '';
-
-        if (!acc.auth || !acc.auth.is_valid) {{
-          canInitiateRelay = false;
-          relayDisabledReason = t('relayDisabledNotAuth');
-        }} else if (usability.code === 'TOKEN_EXPIRED') {{
-          canInitiateRelay = false;
-          relayDisabledReason = t('relayDisabledExpired');
-        }} else if (usability.code === 'REGION_PENDING') {{
-          canInitiateRelay = false;
-          relayDisabledReason = t('relayDisabledRegion');
-        }} else if (isVerificationRequired) {{
-          canInitiateRelay = false;
-          relayDisabledReason = t('relayDisabledVerification');
-        }} else if (!acc.active_pids || acc.active_pids.length === 0) {{
-          canInitiateRelay = false;
-          relayDisabledReason = t('relayDisabledIdle');
-        }} else if ((!acc.active_sessions || !acc.active_sessions.some(s => s && s.conversation_id)) && (!acc.conversations || acc.conversations.length === 0)) {{
-          canInitiateRelay = false;
-          relayDisabledReason = t('relayDisabledNoConvo');
-        }}
-
-        const relayCardBtnHtml = canInitiateRelay
-          ? `<button class="btn-relay-card" onclick="openAccountRelay('${{acc.name}}')" title="${{t('accountRelayTip')}}">${{t('btnRelayAccount')}}</button>`
-          : `<button class="btn-relay-card disabled" disabled title="${{relayDisabledReason}}">${{t('btnRelayAccount')}}</button>`;
-
-        let modelQuotasHtml = '';
-        let modelsToRender = (oq.models && oq.models.length > 0) ? oq.models.slice() : null;
-        if (!modelsToRender || modelsToRender.length === 0) {{
-          const subObjFallback = acc.subscription || {{}};
-          const gDescLower = ((gGroup && gGroup.description) || '').toLowerCase();
-          const cDescLower = ((cGroup && cGroup.description) || '').toLowerCase();
-          const aGroup = (oq.groups && oq.groups.argon) ? oq.groups.argon : null;
-          const hasArgonGroup = !!aGroup;
-          const isSharedClaude55 = cDescLower.includes('5.5');
-          const isNonJioPro = subObjFallback.tier === 'PRO'
-            && subObjFallback.variant !== 'JIO'
-            && String(subObjFallback.label || '').toUpperCase() !== 'JIO';
-          const isSharedGeminiPool = !hasArgonGroup && (
-            gDescLower.includes('carbon')
-            || gDescLower.includes('argon')
-            || gDescLower.includes('neon')
-            || gDescLower.includes('helium')
-            || gDescLower.includes('hydrogen')
-            || subObjFallback.tier === 'ULTRA'
-            || isNonJioPro
-            || isSharedClaude55
-          );
-          const hasGemini5h = !gGroup || !!g5h;
-          const includeClaudeFallback = !!cGroup || (!gGroup && subObjFallback.tier !== 'FREE');
-          const defWkTs = (cWk && cWk.resetTs) ? cWk.resetTs : ((gWk && gWk.resetTs) ? gWk.resetTs : 0);
-          if (hasArgonGroup) {{
-            const aBuckets = aGroup.buckets || {{}};
-            const aWk = aBuckets['gemini-argon-wtu-weekly']
-              || Object.values(aBuckets).find(b => b && (String(b.window || '').toLowerCase() === 'weekly' || String(b.bucketId || '').toLowerCase().includes('weekly')))
-              || null;
-            const argonWkPct = aWk && aWk.remainingPct !== undefined ? Math.round(aWk.remainingPct) : (gWk ? pctWkInt : 100);
-            const argonWkTs = (aWk && aWk.resetTs) ? aWk.resetTs : defWkTs;
-            modelsToRender = [
-              {{
-                id: 'gemini-4-argon',
-                displayName: 'Gemini 4 Argon',
-                provider: 'Google Gemini',
-                providerCode: 'gemini',
-                sortOrder: 1,
-                has5h: false,
-                hasWeekly: true,
-                remainingWkPct: argonWkPct,
-                resetWkTs: argonWkTs,
-                tagTitle: 'New',
-                supportsThinking: true
-              }},
-              {{
-                id: 'gemini-3.8-flash',
-                displayName: 'Gemini',
-                provider: 'Google Gemini',
-                providerCode: 'gemini',
-                sortOrder: 2,
-                has5h: hasGemini5h,
-                hasWeekly: true,
-                remainingWkPct: (gWk ? pctWkInt : 100),
-                resetWkTs: defWkTs,
-                remaining5hPct: hasGemini5h ? (g5h ? pct5hInt : 100) : null,
-                reset5hTs: hasGemini5h && g5h ? g5h.resetTs : null,
-                tagDescription: (gGroup && gGroup.description) || 'Models within this group: Gemini Neon, Gemini Carbon, Gemini Helium, Gemini Hydrogen, Orchestrator (Neon), Orchestrator (Carbon)',
-                supportsThinking: true
-              }}
-            ];
-            if (includeClaudeFallback) {{
-              modelsToRender.push({{
-                id: isSharedClaude55 ? 'claude-models-5-5' : 'claude-models-4-6',
-                displayName: isSharedClaude55 ? 'Claude Models (Opus 5.5 / Sonnet 5.5)' : 'Claude Models (Opus 4.6 / Sonnet 4.6)',
-                provider: 'Anthropic Claude',
-                providerCode: 'anthropic',
-                sortOrder: 3,
-                has5h: true,
-                hasWeekly: true,
-                remainingWkPct: (cWk ? pctClaudeWkInt : 0),
-                resetWkTs: (cWk ? cWk.resetTs : defWkTs),
-                remaining5hPct: (c5h ? pctClaude5hInt : 0),
-                reset5hTs: (c5h ? c5h.resetTs : 0),
-                tagTitle: isSharedClaude55 ? 'New' : null,
-                supportsThinking: true
-              }});
-            }}
-          }} else if (isSharedGeminiPool) {{
-            modelsToRender = [
-              {{
-                id: 'gemini-models',
-                displayName: 'Gemini',
-                provider: 'Google Gemini',
-                providerCode: 'gemini',
-                sortOrder: 1,
-                has5h: hasGemini5h,
-                hasWeekly: true,
-                remainingWkPct: (gWk ? pctWkInt : 100),
-                resetWkTs: defWkTs,
-                remaining5hPct: hasGemini5h ? (g5h ? pct5hInt : 100) : null,
-                reset5hTs: hasGemini5h && g5h ? g5h.resetTs : null,
-                tagTitle: 'New',
-                tagDescription: (gGroup && gGroup.description) || 'Models within this group: Gemini Neon, Gemini Carbon, Gemini Helium, Gemini Hydrogen, Orchestrator (Neon), Orchestrator (Carbon)',
-                supportsThinking: true
-              }}
-            ];
-            if (includeClaudeFallback) {{
-              modelsToRender.push({{
-                id: isSharedClaude55 ? 'claude-models-5-5' : 'claude-models-4-6',
-                displayName: isSharedClaude55 ? 'Claude Models (Opus 5.5 / Sonnet 5.5)' : 'Claude Models (Opus 4.6 / Sonnet 4.6)',
-                provider: 'Anthropic Claude',
-                providerCode: 'anthropic',
-                sortOrder: 2,
-                has5h: true,
-                hasWeekly: true,
-                remainingWkPct: (cWk ? pctClaudeWkInt : 0),
-                resetWkTs: (cWk ? cWk.resetTs : defWkTs),
-                remaining5hPct: (c5h ? pctClaude5hInt : 0),
-                reset5hTs: (c5h ? c5h.resetTs : 0),
-                tagTitle: isSharedClaude55 ? 'New' : null,
-                supportsThinking: true
-              }});
-            }}
-          }} else {{
-            modelsToRender = [
-              {{
-                id: 'gemini-3.8-flash',
-                displayName: 'Gemini 3.8 Flash',
-                provider: 'Google Gemini',
-                providerCode: 'gemini',
-                sortOrder: 1,
-                has5h: hasGemini5h,
-                hasWeekly: true,
-                remainingWkPct: (gWk ? pctWkInt : 100),
-                resetWkTs: defWkTs,
-                remaining5hPct: hasGemini5h ? (g5h ? pct5hInt : 100) : null,
-                reset5hTs: hasGemini5h && g5h ? g5h.resetTs : null,
-                supportsThinking: true
-              }}
-            ];
-            if (includeClaudeFallback) {{
-              modelsToRender.push({{
-                id: 'claude-models-4-6',
-                displayName: 'Claude Models (Opus 4.6 / Sonnet 4.6)',
-                provider: 'Anthropic Claude',
-                providerCode: 'anthropic',
-                sortOrder: 2,
-                has5h: true,
-                hasWeekly: true,
-                remainingWkPct: (cWk ? pctClaudeWkInt : 0),
-                resetWkTs: (cWk ? cWk.resetTs : defWkTs),
-                remaining5hPct: (c5h ? pctClaude5hInt : 0),
-                reset5hTs: (c5h ? c5h.resetTs : 0),
-                supportsThinking: true
-              }});
-            }}
-          }}
-        }}
-
-        // Strict display order: 1. Gemini 4 Ultra/Argon, 2. Gemini 3.8 Flash, 3. Claude Models
-        modelsToRender.sort((a, b) => {{
-          const getOrder = (m) => {{
-            const id = (m.id || '').toLowerCase();
-            const dn = (m.displayName || '').toLowerCase();
-            if (id === 'gemini-models' || id === 'gemini-models-ultra' || id.includes('carbon') || dn.includes('carbon')) return 1;
-            if (id.includes('argon') || dn.includes('argon')) return 1;
-            if (id.includes('flash') || dn.includes('flash') || dn === 'gemini' || dn === 'gemini models') return 2;
-            if (id.includes('claude') || dn.includes('claude') || dn.includes('opus') || dn.includes('sonnet')) return 3;
-            return m.sortOrder || 99;
-          }};
-          return getOrder(a) - getOrder(b);
-        }});
-
-        const renderCapsule = (label, pctVal, rtsVal, isClaude5h, isWeeklyExhausted) => {{
-          const pctInt = Math.round(pctVal !== undefined && pctVal !== null ? pctVal : 100);
-          let fillClass = 'fill-green';
-          let trackClass = 'track-green';
-          if (isAccountDisabled) {{
-            fillClass = 'fill-disabled';
-            trackClass = 'track-disabled';
-          }} else if (isClaude5h && showClaude5hAsDisabled) {{
-            fillClass = 'fill-red';
-            trackClass = 'track-red';
-          }} else if (pctInt <= 10) {{
-            fillClass = 'fill-red';
-            trackClass = 'track-red';
-          }} else if (pctInt <= 25) {{
-            fillClass = 'fill-yellow';
-            trackClass = 'track-yellow';
-          }} else if (!oq.available) {{
-            fillClass = 'fill-disabled';
-            trackClass = 'track-disabled';
-          }}
-
-          let cdHtml = '';
-          if (isRegion) {{
-            cdHtml = `<span>${{t('statusRegion')}}</span>`;
-          }} else if (isVerificationRequired) {{
-            cdHtml = `<span>${{t('statusVerification')}}</span>`;
-          }} else if (isNotAuth) {{
-            cdHtml = `<span>${{t('statusNotAuth')}}</span>`;
-          }} else if (isTokenExpired) {{
-            cdHtml = `<span>${{t('relayDisabledExpired')}}</span>`;
-          }} else if (isClaude5h && showClaude5hAsDisabled) {{
-            cdHtml = `<span>🚫</span> <span>${{t('disabledStatus')}}</span>`;
-          }} else if (pctInt <= 0 || isWeeklyExhausted) {{
-            cdHtml = `<span>⏳</span> <strong class="countdown-time mono" style="color:#fb7185" data-reset-ts="${{rtsVal || 0}}">...</strong>`;
-          }} else if (rtsVal && pctInt < 100) {{
-            cdHtml = `<span>⏳</span> <strong class="countdown-time mono" data-reset-ts="${{rtsVal}}">...</strong>`;
-          }} else {{
-            cdHtml = `<span style="color:${{oq.available ? '#10b981' : 'var(--text-muted)'}}">✓</span> <span>${{oq.available ? t('ready100Short') : t('needLogin')}}</span>`;
-          }}
-
-          const fillWidth = isAccountDisabled ? 0 : ((isClaude5h && showClaude5hAsDisabled) ? 0 : (isWeeklyExhausted ? 0 : (oq.available ? pctInt : 0)));
-          const pctDisplay = isAccountDisabled ? '-' : ((isClaude5h && showClaude5hAsDisabled) ? '0%' : (isWeeklyExhausted ? '0%' : (oq.available ? pctInt + '%' : '-')));
-          const title = `${{label}}: ${{isAccountDisabled ? '-' : (showClaude5hAsDisabled ? t('disabledStatus') : pctDisplay)}}${{rtsVal ? ' • ' + t('exactReleaseTime') + formatExactTime(rtsVal) : ''}}`;
-
-          return `
-            <div class="capsule-meter" title="${{title}}">
-              <div class="capsule-track ${{trackClass}}">
-                <div class="capsule-fill ${{fillClass}}" style="width: ${{fillWidth}}%"></div>
-                <div class="capsule-content">
-                  <span class="capsule-tag">${{label}}</span>
-                  <div class="capsule-center">${{cdHtml}}</div>
-                  <span class="capsule-pct mono">${{pctDisplay}}</span>
-                </div>
-              </div>
-            </div>
-          `;
-        }};
-
-        let blocksHtml = '';
-        modelsToRender.forEach(m => {{
-          const isClaude = (m.providerCode === 'anthropic' || (m.id && m.id.includes('claude')));
-          const isArgon = (m.id && m.id.includes('argon')) || (m.displayName && m.displayName.includes('Argon'));
-          const icon = isClaude ? '🟣' : '♊';
-          const titleColor = isClaude ? 'var(--accent-purple)' : 'var(--accent-blue)';
-
-          // Badges
-          const tagHtml = (m.tagTitle && m.tagTitle.toLowerCase() !== 'thinking')
-            ? `<span class="model-badge tag-${{m.tagTitle.toLowerCase()}}">${{m.tagTitle}}</span>`
-            : '';
-
-          // 7D Quota is always rendered
-          const wkPct = m.remainingWkPct !== undefined ? m.remainingWkPct : (isClaude ? (cWk ? pctClaudeWkInt : 100) : pctWkInt);
-          const wkRts = m.resetWkTs || (isClaude ? (cWk ? cWk.resetTs : null) : (gWk ? gWk.resetTs : null)) || (m.resetTs || (cWk ? cWk.resetTs : null));
-          const isWkExhausted = isClaude
-            ? isClaudeWkExhausted
-            : (wkPct <= 1);
-
-          let capsulesHtml = renderCapsule(t('labelWeekly') || '7D', wkPct, wkRts, false, isWkExhausted);
-
-          // 5H is rendered for all models with has5h !== false
-          const has5h = m.has5h !== false;
-          if (has5h) {{
-            const h5Pct = m.remaining5hPct !== undefined ? m.remaining5hPct : (isClaude ? (c5h ? pctClaude5hInt : 100) : pct5hInt);
-            const nowSeconds = Date.now() / 1000;
-            const h5Rts = (m.reset5hTs !== undefined)
-              ? m.reset5hTs
-              : ((isClaude && c5h && c5h.resetTs)
-                ? c5h.resetTs
-                : ((!isClaude && g5h && g5h.resetTs && (g5h.resetTs - nowSeconds <= 5.5 * 3600))
-                  ? g5h.resetTs
-                  : ((m.resetTs && (m.resetTs - nowSeconds <= 5.5 * 3600)) ? m.resetTs : null)));
-            capsulesHtml += renderCapsule(t('label5h') || '5H', h5Pct, h5Rts, isClaude, isWkExhausted);
-          }}
-
-          const modelTitleTip = m.tagDescription && m.tagDescription !== m.displayName
-            ? `${{m.displayName}} — ${{m.tagDescription}}`
-            : m.displayName;
-
-          blocksHtml += `
-            <div class="model-quota-block">
-              <div class="model-header">
-                <div class="model-name-group">
-                  <span class="model-icon">${{icon}}</span>
-                  <span class="model-name" style="color:${{titleColor}}" title="${{escAttr(modelTitleTip)}}">${{m.displayName}}</span>
-                  ${{tagHtml}}
-                </div>
-              </div>
-              <div class="model-capsules">
-                ${{capsulesHtml}}
-              </div>
-            </div>
-          `;
-        }});
-
-        modelQuotasHtml = `
-          <div class="models-container">
-            ${{blocksHtml}}
-          </div>
-        `;
-
-        const subObj = acc.subscription || {{}};
-        const isUltraAcc = (subObj.tier === 'ULTRA');
-        const tierBadgeHtml = renderTierBadge(subObj);
-        const dispEmail = formatEmail(acc.email);
-        const emailTip = emailMasked ? `${{dispEmail}} (${{t('emailMaskedTip')}})` : (acc.email || '');
-        const card = document.createElement('div');
-        card.className = `account-card ${{isExhausted ? 'card-exhausted' : (isUltraAcc ? 'card-ultra' : '')}}`;
-        card.innerHTML = `
-          <div class="acc-header">
-            <div class="acc-title-area">
-              <div class="acc-id-badge">${{acc.id}}</div>
-              <div style="min-width:0;flex:1">
-                <div class="acc-name">${{acc.name}}</div>
-                <div class="acc-email" title="${{escAttr(emailTip)}}">${{escAttr(dispEmail)}}</div>
-              </div>
-            </div>
-            ${{tierBadgeHtml}}
-          </div>
-          ${{isAnomalyState ? `<div class="acc-status-row">
-            <span class="status-tag ${{badgeClass}}" title="${{usability.reason || ''}}">${{statusLabel}}</span>
-          </div>` : ''}}
-
-          ${{modelQuotasHtml}}
-
-          <!-- Local Token Stats Block -->
-          <div class="metric-block">
-            <div style="font-size:0.75rem;font-weight:700;color:#cbd5e1;margin-bottom:0.5rem;display:flex;align-items:center;justify-content:space-between">
-              <span>${{t('localHistory')}}</span>
-              <span class="mono" style="font-size:0.75rem;color:#fff">${{formatNumber(acc.stats_all.total_tokens)}} <span style="font-size:0.6875rem;color:var(--text-muted)">${{t('totalTokens')}}</span></span>
-            </div>
-            <div class="breakdown-chips">
-              <div class="chip">${{t('chip5hTok')}} <strong>${{formatNumber(acc.stats_5h.total_tokens)}}</strong></div>
-              <div class="chip">${{t('chip5hReq')}} <strong>${{acc.stats_5h.requests}}</strong></div>
-              <div class="chip">${{t('chip7dTok')}} <strong>${{formatNumber(acc.stats_7d.total_tokens)}}</strong></div>
-              <div class="chip">${{t('chip7dReq')}} <strong>${{acc.stats_7d.requests}}</strong></div>
-            </div>
-            <div class="chart-container" style="height:36px;margin-top:0.5rem">
-              ${{sparklineBars}}
-            </div>
-          </div>
-
-          ${{usability.code === 'COOLDOWN_5H' ? `
-          <div style="margin-top:0.6rem;padding:0.45rem 0.65rem;background:rgba(234,179,8,0.08);border:1px dashed rgba(234,179,8,0.3);border-radius:8px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:0.4rem">
-            <span style="font-size:0.6875rem;color:#fef08a;display:flex;align-items:center;gap:4px">
-              <span>⚡</span> <span>${{t('relayCooldownHint')}}</span>
-            </span>
-            ${{canInitiateRelay ? `
-            <button class="btn-relay-quick" onclick="openAccountRelay('${{acc.name}}')">${{t('btnRelay')}} ➔</button>
-            ` : `
-            <button class="btn-relay-quick disabled" disabled title="${{relayDisabledReason}}">${{t('btnRelay')}} ➔</button>
-            `}}
-          </div>
-          ` : ''}}
-
-          <!-- Footer with PID, Shortcut, and Account Relay -->
-          <div class="acc-footer">
-            <div style="display:flex;align-items:center;gap:0.4rem;min-width:0;overflow:hidden">
-              <span class="pid-tag ${{acc.active_pids && acc.active_pids.length ? 'active' : ''}}" title="${{acc.active_pids && acc.active_pids.length ? 'PID: ' + acc.active_pids.join(', ') : ''}}">
-                ${{pidText}}
-              </span>
-              <span class="alias-pill mono" title="${{t('aliasTitle')}}agy-${{acc.id}} / agy-${{acc.name}}">agy-${{acc.id}}</span>
-            </div>
-            ${{relayCardBtnHtml}}
-          </div>
-        `;
-        container.appendChild(card);
-      }});
+      setTxt('total-5h-tokens', formatNumber(stats5h.total_tokens || 0));
+      setTxt('total-5h-reqs', formatNumber(stats5h.requests || 0));
+      setTxt('total-5h-thinking', formatNumber(stats5h.thinking_tokens || 0));
+      setTxt('total-7d-tokens', formatNumber(stats7d.total_tokens || 0));
+      setTxt('total-7d-reqs', formatNumber(stats7d.requests || 0));
+      setTxt('total-all-tokens', formatNumber(statsAll.total_tokens || 0));
+      setTxt('total-all-reqs', formatNumber(statsAll.requests || 0));
 
       // Render Remote Peers Status Bar (only when remote peers are configured)
       const remotePeers = Array.isArray(data.remote_peers) ? data.remote_peers : [];
       const peersBar = document.getElementById('remote-peers-bar');
-      if (peersBar) {{
-        if (remotePeers.length > 0) {{
+      if (peersBar) {
+        if (remotePeers.length > 0) {
           peersBar.style.display = 'flex';
-          let pillsHtml = `<div class="remote-peers-list"><span style="color:#7dd3fc;font-weight:700">${{t('remoteHostsLabel')}}</span>`;
-          remotePeers.forEach(p => {{
+          let pillsHtml = `<div class="peers-left"><span class="peers-label">${t('remoteHostsLabel')}</span>`;
+          pillsHtml += `<span class="peer-pill online"><span class="dot-inline dot-green"></span><strong class="mono">${t('localHostLabel')}</strong></span>`;
+          remotePeers.forEach(p => {
             const isOnline = p.status === 'online';
             const cls = isOnline ? 'online' : 'offline';
-            const srcParts = (p.sources || []).map(s => `${{s.kind === 'desktop' ? 'Desktop' : (s.kind === 'ide' ? 'IDE' : (s.kind === 'cli' ? 'CLI' : s.label))}} ${{s.conversation_count || 0}}`);
-            const srcText = srcParts.length ? ` · ${{srcParts.join(' / ')}}` : '';
+            const srcParts = (p.sources || []).map(s => `${s.kind === 'desktop' ? 'Desktop' : (s.kind === 'ide' ? 'IDE' : (s.kind === 'cli' ? 'CLI' : s.label))} ${s.conversation_count || 0}`);
+            const srcText = srcParts.length ? ` · ${srcParts.join(' / ')}` : '';
             const syncLabel = isOnline
-              ? `${{t('peerOnline')}}${{p.last_sync_at ? ' · ' + p.last_sync_at.slice(11, 16) : ''}}`
-              : (p.last_sync_at ? `${{t('peerOfflineCached')}} ${{p.last_sync_at.slice(5, 16)}}` : t('peerOfflineNoData'));
-            const titleAttr = p.error ? ` title="${{escAttr(p.error)}}"` : '';
-            pillsHtml += `<span class="peer-pill ${{cls}}"${{titleAttr}}><span class="peer-dot ${{cls}}"></span><strong>${{escAttr(p.label || p.id)}}</strong><span style="opacity:0.78">${{escAttr(syncLabel)}}${{escAttr(srcText)}}</span></span>`;
-          }});
-          pillsHtml += `</div><button class="peer-sync-btn" id="btn-sync-peers" onclick="syncRemotePeers()">${{t('syncPeersBtn')}}</button>`;
+              ? `${t('peerOnline')}${p.last_sync_at ? ' · ' + p.last_sync_at.slice(11, 16) : ''}`
+              : (p.last_sync_at ? `${t('peerOfflineCached')} ${p.last_sync_at.slice(5, 16)}` : t('peerOfflineNoData'));
+            const titleAttr = p.error ? ` title="${escAttr(p.error)}"` : '';
+            pillsHtml += `<span class="peer-pill ${cls}"${titleAttr}><span class="dot-inline ${isOnline ? 'dot-green' : 'dot-muted'}"></span><strong class="mono">${escAttr(p.label || p.id)}</strong><span class="peer-meta">${escAttr(syncLabel)}${escAttr(srcText)}</span></span>`;
+          });
+          pillsHtml += `<span class="section-sub" style="margin-left:4px;">${t('legendArcs')} <strong class="mono" style="color:var(--text-primary)" id="tick-legend-pct">${bufPct}%</strong></span></div>`;
+          pillsHtml += `<button class="btn btn-sm" id="btn-sync-peers" type="button" onclick="syncRemotePeers()">${t('syncPeersBtn')}</button>`;
           peersBar.innerHTML = pillsHtml;
-        }} else {{
+        } else {
           peersBar.style.display = 'none';
           peersBar.innerHTML = '';
-        }}
-      }}
+        }
+      }
 
-      // Setup Combined Activity Tabs (Heatmap + Trend Chart)
+      // Render Accounts Grid (Concentric Dual Semi-Arcs)
+      const container = document.getElementById('accounts-container');
+      if (container) {
+        container.innerHTML = '';
+        boardAccounts.forEach(acc => {
+          const usability = acc.usability || {};
+          const subObj = acc.subscription || {};
+          const oq = acc.official_quota || {};
+          const gGroup = (oq.groups && oq.groups.gemini) ? oq.groups.gemini : null;
+          const cGroup = (oq.groups && oq.groups.claude_gpt) ? oq.groups.claude_gpt : null;
+          const aGroup = (oq.groups && oq.groups.argon) ? oq.groups.argon : null;
+
+          const g5h = gGroup && gGroup.buckets ? gGroup.buckets['gemini-5h'] : null;
+          const gWk = gGroup && gGroup.buckets ? gGroup.buckets['gemini-weekly'] : null;
+          const cWk = cGroup && cGroup.buckets ? cGroup.buckets['3p-weekly'] : null;
+          const c5h = cGroup && cGroup.buckets ? cGroup.buckets['3p-5h'] : null;
+
+          const isNotAuth = !acc.auth || !acc.auth.is_valid || usability.code === 'NOT_AUTH';
+          const isRegion = usability.code === 'REGION_PENDING';
+          const isVerificationRequired = usability.code === 'VERIFICATION_REQUIRED';
+          const isTokenExpired = usability.code === 'TOKEN_EXPIRED';
+
+          const hasArgonGroup = !!aGroup;
+          let argonWeeklyPct = null;
+          if (hasArgonGroup) {
+            const aBuckets = aGroup.buckets || {};
+            const aWk = aBuckets['gemini-argon-wtu-weekly']
+              || Object.values(aBuckets).find(b => b && (String(b.window || '').toLowerCase() === 'weekly' || String(b.bucketId || '').toLowerCase().includes('weekly')))
+              || null;
+            if (aWk && aWk.remainingPct !== undefined) argonWeeklyPct = Math.round(aWk.remainingPct);
+          }
+
+          const hasGemini5h = !gGroup || !!g5h;
+          const includeClaudeFallback = !!cGroup || (!gGroup && subObj.tier !== 'FREE');
+
+          // Gemini pool values
+          const pctWk = isNotAuth ? 0 : (gWk && gWk.remainingPct !== undefined ? gWk.remainingPct : 100);
+          const pctWkInt = Math.round(pctWk);
+          const isWklyNearZero = !!(gWk && gWk.remainingPct < 1);
+          const isExhausted = usability.code === 'WEEKLY_EXHAUSTED' || isWklyNearZero;
+          const is5hDisabled = !!(g5h && g5h.disabled);
+          const pct5h = isNotAuth ? 0 : (g5h && g5h.remainingPct !== undefined ? g5h.remainingPct : 100);
+          const pct5hInt = Math.round(pct5h);
+          const show5hAsDisabled = is5hDisabled || isWklyNearZero;
+
+          // Claude & GPT (Other) pool values
+          const isClaudeWkExhausted = cWk && cWk.remainingPct < 1;
+          const isClaude5hDisabled = c5h && c5h.disabled;
+          const showClaude5hAsDisabled = isClaude5hDisabled || isClaudeWkExhausted;
+          let fillClaude5hClass = 'fill-green';
+          if (showClaude5hAsDisabled) {
+            fillClaude5hClass = 'fill-red';
+          }
+          const pctClaudeWk = isNotAuth ? 0 : (cWk && cWk.remainingPct !== undefined ? cWk.remainingPct : 100);
+          const pctClaude5h = isNotAuth ? 0 : (c5h && c5h.remainingPct !== undefined ? c5h.remainingPct : 100);
+          const claude5hStatusText = showClaude5hAsDisabled ? t('disabledStatus') : `${Math.round(pctClaude5h)}%`;
+
+          const tokenExpInfo = (acc.token_expiry || (acc.auth || {}).expiry_info) || {};
+          const isTokenExpiringSoon = tokenExpInfo.state === 'expiring_soon';
+          const isAnomalyState = (usability.code && usability.code !== 'READY') || pctWkInt < 20 || (hasGemini5h && pct5hInt < 20) || isTokenExpiringSoon || isExhausted;
+
+          let statusLabel = usability.label || t('statusReady');
+          let badgeClass = 'status-ready';
+          if (usability.code === 'NOT_AUTH') { statusLabel = t('statusNotAuth'); badgeClass = 'status-exhausted'; }
+          else if (usability.code === 'REGION_PENDING') { statusLabel = t('statusRegion'); badgeClass = 'status-warning'; }
+          else if (isVerificationRequired) { statusLabel = t('statusVerification'); badgeClass = 'status-warning'; }
+          else if (isTokenExpired) { statusLabel = t('statusExpired'); badgeClass = 'status-exhausted'; }
+          else if (isExhausted) {
+            statusLabel = (isWklyNearZero && isClaudeWkExhausted) ? t('statusExhaustedBoth') : t('statusExhaustedGemini');
+            badgeClass = 'status-exhausted';
+          } else if (usability.code === 'CLAUDE_EXHAUSTED') { statusLabel = t('statusClaudeEx'); badgeClass = 'status-warning'; }
+          else if (usability.code === 'COOLDOWN_5H') {
+            statusLabel = show5hAsDisabled ? t('disabledStatus') : `${t('statusCooldown')} (${pct5hInt}%)`;
+            badgeClass = 'status-warning';
+          } else if (isTokenExpiringSoon) {
+            statusLabel = `${t('statusExpiringSoon')} (${tokenExpInfo.days_remaining}d)`;
+            badgeClass = 'status-warning';
+          } else if (pctWkInt <= 10 || (hasGemini5h && pct5hInt <= 10)) {
+            statusLabel = hasGemini5h ? `${t('statusReady')} (7D:${pctWkInt}% 5H:${pct5hInt}%)` : `${t('statusReady')} (7D:${pctWkInt}%)`;
+            badgeClass = 'status-exhausted';
+          } else if (usability.code === 'LOW_WEEKLY' || pctWkInt <= 25 || (hasGemini5h && pct5hInt <= 25)) {
+            statusLabel = hasGemini5h ? `${t('statusReady')} (7D:${pctWkInt}% 5H:${pct5hInt}%)` : `${t('statusReady')} (7D:${pctWkInt}%)`;
+            badgeClass = 'status-warning';
+          }
+
+          const stateFlags = { isNotAuth, isRegion, isVerificationRequired, isTokenExpired, oqAvailable: !!oq.available };
+          const geminiPoolCfg = {
+            has5h: hasGemini5h,
+            pctWk: pctWk,
+            wkResetTs: gWk ? gWk.resetTs : 0,
+            isWkExhausted: isWklyNearZero,
+            pct5h: pct5h,
+            h5ResetTs: g5h ? g5h.resetTs : 0,
+            show5hAsDisabled: show5hAsDisabled,
+          };
+          const otherPoolCfg = includeClaudeFallback ? {
+            has5h: !cGroup || !!c5h,
+            pctWk: pctClaudeWk,
+            wkResetTs: cWk ? cWk.resetTs : 0,
+            isWkExhausted: !!isClaudeWkExhausted,
+            pct5h: pctClaude5h,
+            h5ResetTs: c5h ? c5h.resetTs : 0,
+            show5hAsDisabled: !!showClaude5hAsDisabled,
+          } : null;
+
+          const geminiHtml = renderPoolCol('Gemini', geminiPoolCfg, 'var(--pool-gemini)', 'var(--pool-gemini-soft)', bufPct, Object.assign({}, stateFlags, { isClaude: false }));
+          const otherHtml = renderPoolCol('Other', otherPoolCfg, 'var(--pool-other)', 'var(--pool-other-soft)', bufPct, Object.assign({}, stateFlags, { isClaude: true }));
+
+          const dailyEntries = Object.entries(acc.daily_stats || {});
+          const maxDaily = Math.max(...dailyEntries.map(([, d]) => (d && d.total_tokens) || 0), 1000);
+          const miniBars = dailyEntries.slice(-7).map(([dStr, dStat], idx, arr) => {
+            const tok = (dStat && dStat.total_tokens) || 0;
+            const req = (dStat && dStat.requests) || 0;
+            const hPct = Math.max(8, Math.round((tok / maxDaily) * 100));
+            const tip = `<div class="tt-title">${escAttr(dStr)}</div><div class="tt-row"><span>Tokens</span><strong>${formatNumber(tok)}</strong></div><div class="tt-row"><span>${t('thRequests')}</span><strong>${req}</strong></div>`;
+            return `<div class="spark-mini-col ${idx === arr.length - 1 ? 'today' : ''}" onmouseenter='showTooltipHtml(event, ${JSON.stringify(tip)})' onmousemove="moveHeatmapTooltip(event)" onmouseleave="hideHeatmapTooltip()"><div class="spark-mini-bar" style="height:${hPct}%"></div></div>`;
+          }).join('');
+
+          // Relay eligibility for this source card
+          let canInitiateRelay = true;
+          let relayDisabledReason = '';
+          if (!acc.auth || !acc.auth.is_valid) {
+            canInitiateRelay = false;
+            relayDisabledReason = t('relayDisabledNotAuth');
+          } else if (usability.code === 'TOKEN_EXPIRED') {
+            canInitiateRelay = false;
+            relayDisabledReason = t('relayDisabledExpired');
+          } else if (usability.code === 'REGION_PENDING') {
+            canInitiateRelay = false;
+            relayDisabledReason = t('relayDisabledRegion');
+          } else if (isVerificationRequired) {
+            canInitiateRelay = false;
+            relayDisabledReason = t('relayDisabledVerification');
+          } else if (!acc.active_pids || acc.active_pids.length === 0) {
+            canInitiateRelay = false;
+            relayDisabledReason = t('relayDisabledIdle');
+          } else if ((!acc.active_sessions || !acc.active_sessions.some(s => s && s.conversation_id)) && (!acc.conversations || acc.conversations.length === 0)) {
+            canInitiateRelay = false;
+            relayDisabledReason = t('relayDisabledNoConvo');
+          }
+
+          const pids = Array.isArray(acc.active_pids) ? acc.active_pids : [];
+          const pidText = pids.length === 0 ? t('pidIdle') : (pids.length > 1 ? `${t('pidRunning')} (${pids.length})` : `${t('pidSingle')} ${pids[0]}`);
+          const acc5h = acc.stats_5h || {};
+          const acc7d = acc.stats_7d || {};
+          const accAll = acc.stats_all || {};
+          const isUltraAcc = (subObj.tier === 'ULTRA');
+          const dispEmail = formatEmail(acc.email);
+          const emailTip = emailMasked ? `${dispEmail} (${t('emailMaskedTip')})` : (acc.email || '');
+          const rightStatChip = (hasArgonGroup && argonWeeklyPct !== null)
+            ? `<span class="argon-chip" title="Pro Argon 7D">Argon ${argonWeeklyPct}%</span>`
+            : `<span>${t('statAllShort')} <strong>${formatCompact(accAll.total_tokens || 0)}</strong></span>`;
+
+          const cardCls = `account-card glass-surface glass-sheen-card ${isExhausted ? 'card-exhausted state-exhausted' : (isUltraAcc ? 'card-ultra' : (badgeClass === 'status-warning' && isAnomalyState ? 'state-warning' : ''))}`;
+          const card = document.createElement('article');
+          card.className = cardCls;
+          card.setAttribute('data-claude-5h-class', fillClaude5hClass);
+          card.setAttribute('data-claude-5h-status', claude5hStatusText);
+          card.innerHTML = `
+            <div class="acc-head">
+              <div class="acc-identity">
+                <div class="acc-index">${escAttr(acc.id)}</div>
+                <div class="acc-name-wrap">
+                  <div class="acc-name-line">
+                    <span class="acc-name">${escAttr(acc.name)}</span>
+                    ${renderTierBadge(subObj)}
+                  </div>
+                  <div class="acc-email" title="${escAttr(emailTip)}">${escAttr(dispEmail)}</div>
+                </div>
+              </div>
+            </div>
+            ${isAnomalyState ? `<div class="acc-status-row"><span class="status-tag ${badgeClass}" title="${escAttr(usability.reason || '')}">${escAttr(statusLabel)}</span></div>` : ''}
+            <div class="dual-gauges">${geminiHtml}${otherHtml}</div>
+            <div class="acc-stats-strip">
+              <span>5H <strong>${formatCompact(acc5h.total_tokens || 0)}</strong>/${acc5h.requests || 0}</span>
+              <span>7D <strong>${formatCompact(acc7d.total_tokens || 0)}</strong>/${acc7d.requests || 0}</span>
+              ${rightStatChip}
+            </div>
+            ${usability.code === 'COOLDOWN_5H' ? `
+            <div class="cooldown-strip">
+              <span>${t('relayCooldownHint')}</span>
+              ${canInitiateRelay
+                ? `<button class="btn-relay-quick" type="button" onclick="openAccountRelay('${escAttr(acc.name)}')">${t('btnRelay')}</button>`
+                : `<button class="btn-relay-quick disabled" type="button" disabled title="${escAttr(relayDisabledReason)}">${t('btnRelay')}</button>`}
+            </div>` : ''}
+            <div class="acc-foot">
+              <div class="acc-runtime" title="${pids.length ? 'PID: ' + pids.join(', ') : t('pidIdle')}">
+                <span class="dot-inline ${pids.length ? 'dot-green' : 'dot-muted'}"></span>
+                <span class="alias-code" title="${t('aliasTitle')}agy-${escAttr(acc.id)} / agy-${escAttr(acc.name)}">agy-${escAttr(acc.id)}</span>
+                ${pids.length > 0 ? `<span style="font-size:9.5px;color:var(--status-green)">${escAttr(pidText)}</span>` : ''}
+              </div>
+              <div class="inline-spark" title="7D ${formatNumber(acc7d.total_tokens || 0)} Tokens">
+                <div class="spark-bars-mini">${miniBars}</div>
+                <span class="spark-total">${formatCompact(acc7d.total_tokens || 0)}</span>
+              </div>
+              <button class="btn btn-sm btn-relay-compact ${canInitiateRelay ? '' : 'disabled'}" type="button"
+                      ${canInitiateRelay ? `onclick="openAccountRelay('${escAttr(acc.name)}')" title="${escAttr(t('accountRelayTip'))}"` : `disabled title="${escAttr(relayDisabledReason)}"`}>
+                <span>${t('btnRelayAccount')}</span>
+              </button>
+            </div>
+          `;
+          container.appendChild(card);
+        });
+        bindGlassSheen();
+      }
+
+      // Setup Combined Activity Slider Tabs (Heatmap + Trend Chart)
       const heatmapTabs = document.getElementById('heatmap-tabs');
-      const allLabel = remotePeers.length > 0 ? t('allHostsCombined') : t('allCombined');
-      heatmapTabs.innerHTML = `<button class="tab-btn" id="btn-tab-all" data-tab-key="all" onclick="switchAccountView('all', this)">${{allLabel}}</button>`;
-      if (remotePeers.length > 0) {{
-        const localBtn = document.createElement('button');
-        localBtn.className = 'tab-btn';
-        localBtn.setAttribute('data-tab-key', 'local');
-        localBtn.innerText = t('localHostOnly');
-        localBtn.onclick = () => switchAccountView('local', localBtn);
-        heatmapTabs.appendChild(localBtn);
+      if (heatmapTabs) {
+        const allLabel = remotePeers.length > 0 ? t('allHostsCombined') : t('allCombined');
+        let html = `<span class="glass-thumb" aria-hidden="true"></span>`;
+        html += `<button class="seg-opt" type="button" id="btn-tab-all" data-value="all" data-tab-key="all">${escAttr(allLabel)}</button>`;
+        if (remotePeers.length > 0) {
+          html += `<button class="seg-opt" type="button" data-value="local" data-tab-key="local">${escAttr(t('localHostOnly'))}</button>`;
+          remotePeers.forEach(p => {
+            const key = `peer:${p.id}`;
+            html += `<button class="seg-opt" type="button" data-value="${escAttr(key)}" data-tab-key="${escAttr(key)}">${escAttr(p.label || p.id)}</button>`;
+          });
+        }
+        boardAccounts.forEach(acc => {
+          html += `<button class="seg-opt" type="button" data-value="${escAttr(acc.name)}" data-tab-key="${escAttr(acc.name)}">${escAttr(acc.name)}</button>`;
+        });
+        heatmapTabs.innerHTML = html;
+        const existing = sliderRegistry.get('heatmap-tabs');
+        if (existing) { existing.resetInit(); existing.syncToValue(currentAccount, true); }
+        else createSpringSlider(heatmapTabs, val => switchAccountView(val))?.syncToValue(currentAccount, true);
+      }
 
-        remotePeers.forEach(p => {{
-          const key = `peer:${{p.id}}`;
-          const btn = document.createElement('button');
-          btn.className = 'tab-btn';
-          btn.setAttribute('data-tab-key', key);
-          const dot = p.status === 'online' ? '●' : '○';
-          btn.innerText = `${{dot}} ${{p.label || p.id}}`;
-          btn.onclick = () => switchAccountView(key, btn);
-          heatmapTabs.appendChild(btn);
-        }});
-      }}
-      boardAccounts.forEach(acc => {{
-        const btn = document.createElement('button');
-        btn.className = 'tab-btn';
-        btn.setAttribute('data-tab-key', acc.name);
-        btn.innerText = `${{t('accTabPrefix')}} ${{acc.id}} (${{acc.name}})`;
-        btn.onclick = () => switchAccountView(acc.name, btn);
-        heatmapTabs.appendChild(btn);
-      }});
-
-      // Render Initial Activity Views (Heatmap & Trend Chart)
-      switchAccountView(currentAccount || 'all');
-
-      // Setup Table Tabs
+      // Setup Table Account Filter Slider Tabs
       const tabsContainer = document.getElementById('account-tabs');
-      tabsContainer.innerHTML = `<button class="tab-btn active" id="btn-tab-table-all" onclick="filterTable('all', this)">${{t('allAccTab')}}</button>`;
-      boardAccounts.forEach(acc => {{
-        const btn = document.createElement('button');
-        btn.className = 'tab-btn';
-        btn.innerText = `${{t('accTabPrefix')}} ${{acc.id}} (${{acc.name}})`;
-        btn.onclick = () => filterTable(acc.name, btn);
-        tabsContainer.appendChild(btn);
-      }});
+      if (tabsContainer) {
+        let html = `<span class="glass-thumb" aria-hidden="true"></span>`;
+        html += `<button class="seg-opt" type="button" id="btn-tab-table-all" data-value="all">${escAttr(t('allAccTab'))}</button>`;
+        boardAccounts.forEach(acc => {
+          html += `<button class="seg-opt" type="button" data-value="${escAttr(acc.name)}">${escAttr(acc.name)}</button>`;
+        });
+        tabsContainer.innerHTML = html;
+        const existing = sliderRegistry.get('account-tabs');
+        if (existing) { existing.resetInit(); existing.syncToValue(currentTableAccount, true); }
+        else createSpringSlider(tabsContainer, val => filterTable(val))?.syncToValue(currentTableAccount, true);
+      }
 
-      // Render Detailed Table
+      renderHeatmap(currentAccount, currentHeatmapRange);
+      renderTrendChart(currentAccount, currentTrendRange, morphState.liveYs.length === 0);
       renderTable(currentTableAccount || 'all');
       renderAccountAdmin();
-      applyAccountAdminVisibility();
-    }}
+      syncAllSlidersInstant();
+    }
 
-    let currentTrendDimension = 'total';
-
-    function setTrendDimension(dim, clickedBtn) {{
-      currentTrendDimension = dim;
-      document.querySelectorAll('#dimension-selector .range-btn').forEach(b => b.classList.remove('active'));
-      if (clickedBtn) {{
-        clickedBtn.classList.add('active');
-      }}
-      renderTrendChart(currentAccount, currentTrendRange);
-    }}
-
-    function setTrendScale(scale, clickedBtn) {{
-      currentTrendScale = scale;
-      document.querySelectorAll('#scale-selector .range-btn').forEach(b => b.classList.remove('active'));
-      if (clickedBtn) {{
-        clickedBtn.classList.add('active');
-      }}
-      renderTrendChart(currentAccount, currentTrendRange);
-    }}
-
-    function resolveActivitySource(accountName) {{
+    // =========================================
+    // Activity Source Resolver & Heatmap
+    // =========================================
+    function resolveActivitySource(accountName) {
       const todayDate = data.today_date || new Date().toISOString().slice(0, 10);
-      let sourceCalendar = {{}};
-      let sourceTodayHourly = {{}};
-      let todayStat = {{ total_tokens: 0, requests: 0 }};
+      const totals = data.totals || {};
+      const accounts = Array.isArray(data.accounts) ? data.accounts : [];
+      const remotePeers = Array.isArray(data.remote_peers) ? data.remote_peers : [];
+      let sourceCalendar = {};
+      let sourceTodayHourly = {};
+      let todayStat = { total_tokens: 0, requests: 0 };
 
-      if (accountName === 'all') {{
-        sourceCalendar = data.totals_calendar || {{}};
-        sourceTodayHourly = data.totals_today_hourly || {{}};
-        todayStat = (data.totals && data.totals.today) ? data.totals.today : (sourceCalendar[todayDate] || todayStat);
-      }} else if (accountName === 'local') {{
-        sourceCalendar = data.local_totals_calendar || data.totals_calendar || {{}};
-        sourceTodayHourly = data.local_totals_today_hourly || data.totals_today_hourly || {{}};
+      if (accountName === 'all') {
+        sourceCalendar = data.totals_calendar || {};
+        sourceTodayHourly = data.totals_today_hourly || {};
+        todayStat = totals.today ? totals.today : (sourceCalendar[todayDate] || todayStat);
+      } else if (accountName === 'local') {
+        sourceCalendar = data.local_totals_calendar || data.totals_calendar || {};
+        sourceTodayHourly = data.local_totals_today_hourly || data.totals_today_hourly || {};
         todayStat = (data.local_totals && data.local_totals.today) ? data.local_totals.today : (sourceCalendar[todayDate] || todayStat);
-      }} else if (String(accountName || '').startsWith('peer:')) {{
+      } else if (String(accountName || '').startsWith('peer:')) {
         const pid = String(accountName).slice(5);
-        const peer = (data.remote_peers || []).find(p => p.id === pid);
-        sourceCalendar = peer ? (peer.calendar_stats || {{}}) : {{}};
-        sourceTodayHourly = peer ? (peer.today_hourly || {{}}) : {{}};
+        const peer = remotePeers.find(p => p.id === pid);
+        sourceCalendar = peer ? (peer.calendar_stats || {}) : {};
+        sourceTodayHourly = peer ? (peer.today_hourly || {}) : {};
         todayStat = (peer && peer.today_stats) ? peer.today_stats : (sourceCalendar[todayDate] || todayStat);
-      }} else {{
-        const acc = (data.accounts || []).find(a => a.name === accountName);
-        sourceCalendar = acc ? (acc.calendar_stats || {{}}) : {{}};
-        sourceTodayHourly = acc ? (acc.today_hourly || {{}}) : {{}};
+      } else {
+        const acc = accounts.find(a => a.name === accountName);
+        sourceCalendar = acc ? (acc.calendar_stats || {}) : {};
+        sourceTodayHourly = acc ? (acc.today_hourly || {}) : {};
         todayStat = (acc && acc.today_stats) ? acc.today_stats : (sourceCalendar[todayDate] || todayStat);
-      }}
-      return {{ sourceCalendar, sourceTodayHourly, todayStat, todayDate }};
-    }}
+      }
+      return { sourceCalendar, sourceTodayHourly, todayStat, todayDate };
+    }
 
-    function switchAccountView(accountName, clickedBtn) {{
-      currentAccount = accountName;
-      document.querySelectorAll('#heatmap-tabs .tab-btn').forEach(b => b.classList.remove('active'));
-      if (clickedBtn) {{
-        clickedBtn.classList.add('active');
-      }} else {{
-        const matchedTab = Array.from(document.querySelectorAll('#heatmap-tabs .tab-btn')).find(
-          b => b.getAttribute('data-tab-key') === accountName
-        ) || document.querySelector('#heatmap-tabs .tab-btn');
-        if (matchedTab) matchedTab.classList.add('active');
-      }}
-      renderHeatmap(accountName, currentHeatmapRange);
-      renderTrendChart(accountName, currentTrendRange);
-    }}
+    function switchAccountView(accountName) {
+      currentAccount = accountName || 'all';
+      sliderRegistry.get('heatmap-tabs')?.syncToValue(currentAccount);
+      renderHeatmap(currentAccount, currentHeatmapRange);
+      renderTrendChart(currentAccount, currentTrendRange);
+    }
 
-    function setTrendRange(rangeKey, clickedBtn) {{
-      currentTrendRange = rangeKey;
-      document.querySelectorAll('#trend-range-selector .range-btn').forEach(b => b.classList.remove('active'));
-      if (clickedBtn) {{
-        clickedBtn.classList.add('active');
-      }}
-      renderTrendChart(currentAccount, rangeKey);
-    }}
-
-    function setHeatmapRange(rangeKey, clickedBtn) {{
+    function setHeatmapRange(rangeKey, clickedBtn) {
+      if (currentHeatmapRange === rangeKey && clickedBtn) return;
       currentHeatmapRange = rangeKey;
-      document.querySelectorAll('#heatmap-range-selector .range-btn').forEach(b => b.classList.remove('active'));
-      if (clickedBtn) {{
-        clickedBtn.classList.add('active');
-      }}
+      sliderRegistry.get('heatmap-range-selector')?.syncToValue(rangeKey);
       renderHeatmap(currentAccount, rangeKey);
-    }}
+    }
 
-    function renderHeatmap(accountName, rangeKey) {{
+    function setTrendDimension(dim, clickedBtn) {
+      if (currentTrendDimension === dim && clickedBtn) return;
+      currentTrendDimension = dim;
+      sliderRegistry.get('dimension-selector')?.syncToValue(dim);
+      renderTrendChart(currentAccount, currentTrendRange);
+    }
+
+    function setTrendScale(scale, clickedBtn) {
+      if (currentTrendScale === scale && clickedBtn) return;
+      currentTrendScale = scale;
+      sliderRegistry.get('scale-selector')?.syncToValue(scale);
+      renderTrendChart(currentAccount, currentTrendRange);
+    }
+
+    function setTrendRange(rangeKey, clickedBtn) {
+      if (currentTrendRange === rangeKey && clickedBtn) return;
+      currentTrendRange = rangeKey;
+      sliderRegistry.get('trend-range-selector')?.syncToValue(rangeKey);
+      renderTrendChart(currentAccount, rangeKey);
+    }
+
+    function renderHeatmap(accountName, rangeKey) {
       if (!rangeKey) rangeKey = currentHeatmapRange;
-      const {{ sourceCalendar, todayStat, todayDate }} = resolveActivitySource(accountName);
-
-      const allDays = Object.values(sourceCalendar);
-      if (!allDays.length) return;
+      const { sourceCalendar, todayStat, todayDate } = resolveActivitySource(accountName);
+      const gridContainer = document.getElementById('heatmap-grid-container');
+      const summaryContainer = document.getElementById('heatmap-summary-chips');
+      const allDays = Object.values(sourceCalendar || {});
+      if (!allDays.length) {
+        if (gridContainer) gridContainer.innerHTML = `<span class="section-sub">${t('noRecords')}</span>`;
+        if (summaryContainer) summaryContainer.innerHTML = '';
+        return;
+      }
 
       const firstDate = new Date(allDays[0].date);
-      let firstDow = (firstDate.getUTCDay() + 6) % 7; // Mon=0, Sun=6
-
+      const firstDow = (firstDate.getUTCDay() + 6) % 7;
       let currentWeek = new Array(firstDow).fill(null);
       const allWeeks = [];
-
-      allDays.forEach(d => {{
+      allDays.forEach(d => {
         currentWeek.push(d);
-        if (currentWeek.length === 7) {{
-          allWeeks.push(currentWeek);
-          currentWeek = [];
-        }}
-      }});
-      if (currentWeek.length > 0) {{
-        while (currentWeek.length < 7) {{
-          currentWeek.push(null);
-        }}
+        if (currentWeek.length === 7) { allWeeks.push(currentWeek); currentWeek = []; }
+      });
+      if (currentWeek.length > 0) {
+        while (currentWeek.length < 7) currentWeek.push(null);
         allWeeks.push(currentWeek);
-      }}
+      }
 
       let weeks = allWeeks;
-      if (rangeKey === 'current') {{
-        weeks = allWeeks.slice(-1);
-      }} else if (rangeKey === '4w') {{
-        weeks = allWeeks.slice(-4);
-      }}
+      if (rangeKey === 'current') weeks = allWeeks.slice(-1);
+      else if (rangeKey === '4w') weeks = allWeeks.slice(-4);
 
       const displayedDays = weeks.flat().filter(d => d !== null);
-      const activeDays = displayedDays.filter(d => d.total_tokens > 0);
-      const totalTokens = displayedDays.reduce((sum, d) => sum + d.total_tokens, 0);
-      const totalRequests = displayedDays.reduce((sum, d) => sum + d.requests, 0);
-      const maxDay = displayedDays.reduce((prev, curr) => (curr.total_tokens > prev.total_tokens ? curr : prev), {{ total_tokens: 0, date: '-' }});
-
-      const summaryContainer = document.getElementById('heatmap-summary-chips');
-      if (summaryContainer) {{
-        summaryContainer.innerHTML = `
-          <div class="metric-chip highlight-cyan">${{t('todayUsage')}} <strong>${{formatNumber(todayStat.total_tokens)}}</strong> <span class="chip-sub">(${{todayStat.requests}}${{t('unitTimes')}})</span></div>
-          <div class="metric-chip">${{t('activeDays')}} <strong>${{activeDays.length}} / ${{displayedDays.length}} ${{t('unitDays')}}</strong></div>
-          <div class="metric-chip">${{t('rangeTotal')}} <strong>${{formatNumber(totalTokens)}}</strong></div>
-          <div class="metric-chip">${{t('totalCalls')}} <strong>${{formatNumber(totalRequests)}}</strong></div>
-          <div class="metric-chip">${{t('peakDay')}} <strong>${{formatNumber(maxDay.total_tokens)}}</strong> <span class="chip-sub">(${{maxDay.date}})</span></div>
-        `;
-      }}
+      const activeDays = displayedDays.filter(d => (d.total_tokens || 0) > 0);
+      const totalTokens = displayedDays.reduce((s, d) => s + (d.total_tokens || 0), 0);
+      const maxDay = displayedDays.reduce((prev, curr) => ((curr.total_tokens || 0) > (prev.total_tokens || 0) ? curr : prev), { total_tokens: 0, date: '-' });
 
       const nonZeroVals = activeDays.map(d => d.total_tokens).sort((a, b) => a - b);
       const maxTok = nonZeroVals.length ? nonZeroVals[nonZeroVals.length - 1] : 0;
       let q1, q2, q3;
-      if (nonZeroVals.length >= 4) {{
+      if (nonZeroVals.length >= 4) {
         q1 = nonZeroVals[Math.floor(nonZeroVals.length * 0.25)];
         q2 = nonZeroVals[Math.floor(nonZeroVals.length * 0.5)];
         q3 = nonZeroVals[Math.floor(nonZeroVals.length * 0.75)];
-      }} else if (maxTok > 0) {{
-        q1 = Math.round(maxTok * 0.15);
-        q2 = Math.round(maxTok * 0.40);
-        q3 = Math.round(maxTok * 0.75);
-      }} else {{
-        q1 = 10000; q2 = 50000; q3 = 200000;
-      }}
+      } else if (maxTok > 0) {
+        q1 = Math.round(maxTok * 0.15); q2 = Math.round(maxTok * 0.40); q3 = Math.round(maxTok * 0.75);
+      } else { q1 = 10000; q2 = 50000; q3 = 200000; }
 
-      function getLevel(tok) {{
-        if (!tok || tok <= 0) return 0;
-        if (tok <= q1) return 1;
-        if (tok <= q2) return 2;
-        if (tok <= q3) return 3;
-        return 4;
-      }}
+      const getLevel = tok => (!tok || tok <= 0) ? 0 : (tok <= q1 ? 1 : (tok <= q2 ? 2 : (tok <= q3 ? 3 : 4)));
 
-      const gridContainer = document.getElementById('heatmap-grid-container');
-      if (gridContainer) {{
-        gridContainer.innerHTML = '';
+      if (gridContainer) {
+        const labelsHtml = `<div class="heatmap-day-labels">${t('dayLabels').map(l => `<span>${l}</span>`).join('')}</div>`;
+        const weeksHtml = weeks.map(week => `<div class="heatmap-col">${week.map(day => {
+          if (!day) return `<div class="hm-cell" style="opacity:0.2;pointer-events:none"></div>`;
+          const isToday = day.date === todayDate;
+          const lvl = getLevel(day.total_tokens);
+          return `<div class="hm-cell ${lvl > 0 ? 'lvl-' + lvl : ''} ${isToday ? 'is-today' : ''}"
+            data-date="${escAttr(day.date)}"
+            data-tokens="${day.total_tokens || 0}"
+            data-prompt="${day.prompt_tokens || 0}"
+            data-cached="${day.cached_tokens || 0}"
+            data-candidate="${day.candidate_tokens || 0}"
+            data-thinking="${day.thinking_tokens || 0}"
+            data-output="${day.output_tokens || 0}"
+            data-reqs="${day.requests || 0}"
+            data-models="${encodeURIComponent(JSON.stringify(day.models || {}))}"
+            data-istoday="${isToday ? '1' : '0'}"
+            onmouseenter="showHeatmapTooltip(event, this)"
+            onmousemove="moveHeatmapTooltip(event)"
+            onmouseleave="hideHeatmapTooltip()"></div>`;
+        }).join('')}</div>`).join('');
+        gridContainer.innerHTML = `${labelsHtml}<div class="heatmap-weeks">${weeksHtml}</div>`;
+      }
 
-        let bodyHtml = `
-          <div class="heatmap-body">
-            <div class="heatmap-days-labels">
-              <span>${{t('dayMon')}}</span>
-              <span></span>
-              <span>${{t('dayWed')}}</span>
-              <span></span>
-              <span>${{t('dayFri')}}</span>
-              <span></span>
-              <span>${{t('daySun')}}</span>
-            </div>
-            <div class="heatmap-weeks-container">
+      if (summaryContainer) {
+        summaryContainer.innerHTML = `
+          <span class="metric-inline metric-highlight">${t('todayUsage')} <strong>${formatNumber(todayStat.total_tokens || 0)}</strong> <span style="color:var(--text-muted)">(${todayStat.requests || 0}${t('unitTimes')})</span></span>
+          <span class="metric-inline">${t('activeDays')} <strong>${activeDays.length}/${displayedDays.length} ${t('unitDays')}</strong></span>
+          <span class="metric-inline">${t('rangeTotal')} <strong>${formatCompact(totalTokens)}</strong></span>
+          <span class="metric-inline">${t('peakDay')} <strong>${formatCompact(maxDay.total_tokens || 0)}</strong> <span class="mono" style="color:var(--text-muted)">(${escAttr(maxDay.date)})</span></span>
         `;
+      }
+    }
 
-        weeks.forEach((week, wIdx) => {{
-          bodyHtml += `<div class="heatmap-week-col">`;
-          week.forEach((day, dIdx) => {{
-            if (!day) {{
-              bodyHtml += `<div class="heatmap-cell level-0" style="opacity:0.2;pointer-events:none"></div>`;
-            }} else {{
-              const isToday = (day.date === todayDate);
-              const lvl = getLevel(day.total_tokens);
-              bodyHtml += `
-                <div class="heatmap-cell level-${{lvl}} ${{isToday ? 'today-cell' : ''}}" 
-                     data-date="${{day.date}}" 
-                     data-tokens="${{day.total_tokens}}"
-                     data-prompt="${{day.prompt_tokens}}"
-                     data-cached="${{day.cached_tokens || 0}}"
-                     data-candidate="${{day.candidate_tokens || 0}}"
-                     data-thinking="${{day.thinking_tokens}}"
-                     data-output="${{day.output_tokens}}"
-                     data-reqs="${{day.requests}}"
-                     data-models="${{encodeURIComponent(JSON.stringify(day.models || {{}}))}}"
-                     data-istoday="${{isToday ? '1' : '0'}}"
-                     onmouseenter="showHeatmapTooltip(event, this)"
-                     onmousemove="moveHeatmapTooltip(event)"
-                     onmouseleave="hideHeatmapTooltip()">
-                </div>
-              `;
-            }}
-          }});
-          bodyHtml += `</div>`;
-        }});
-
-        bodyHtml += `</div></div>`;
-        gridContainer.innerHTML = bodyHtml;
-      }}
-    }}
-
-    // ==========================================
-    // Token Trend Curve Chart Renderer
-    // ==========================================
-    function renderTrendChart(accountName, rangeKey) {{
-      const {{ sourceCalendar, sourceTodayHourly, todayStat, todayDate }} = resolveActivitySource(accountName);
-      const isHourly = (rangeKey === 'today');
-      const rawCurrentHour = (typeof data.current_hour === 'number') ? data.current_hour : new Date().getHours();
-      const currentHour = Math.max(0, Math.min(23, rawCurrentHour));
-      const currentHourKey = String(currentHour).padStart(2, '0') + ':00';
-
-      let chartDays = [];
-      if (isHourly) {{
-        const allHours = [];
-        let lastNonZeroHour = 0;
-        for (let h = 0; h < 24; h++) {{
-          const hKey = String(h).padStart(2, '0') + ':00';
-          const bucket = (sourceTodayHourly && sourceTodayHourly[hKey]) ? sourceTodayHourly[hKey] : {{
-            date: `${{todayDate}} ${{hKey}}`,
-            hour: hKey,
-            requests: 0,
-            prompt_tokens: 0,
-            candidate_tokens: 0,
-            cached_tokens: 0,
-            thinking_tokens: 0,
-            output_tokens: 0,
-            total_tokens: 0,
-            models: {{}},
-          }};
-          const normalized = Object.assign({{ date: `${{todayDate}} ${{hKey}}`, hour: hKey }}, bucket);
-          if ((normalized.total_tokens || 0) > 0) lastNonZeroHour = h;
-          allHours.push(normalized);
-        }}
-        const endHour = Math.max(currentHour, lastNonZeroHour);
-        chartDays = allHours.slice(0, endHour + 1);
-      }} else {{
-        const allDays = Object.values(sourceCalendar);
-        if (!allDays.length) return;
-
-        chartDays = allDays;
-        if (rangeKey === '7d') {{
-          chartDays = allDays.slice(-7);
-        }} else if (rangeKey === '14d') {{
-          chartDays = allDays.slice(-14);
-        }} else if (rangeKey === 'sep') {{
-          chartDays = allDays.filter(d => d.date >= '2026-09-01');
-        }}
-      }}
-      if (!chartDays.length) return;
-
-      const totalTok = chartDays.reduce((sum, d) => sum + (d.total_tokens || 0), 0);
-      const totalReq = chartDays.reduce((sum, d) => sum + (d.requests || 0), 0);
-      const avgTok = chartDays.length ? Math.round(totalTok / chartDays.length) : 0;
-      const maxDay = chartDays.reduce((prev, curr) => ((curr.total_tokens || 0) > (prev.total_tokens || 0) ? curr : prev), {{ total_tokens: 0, date: '-', hour: '-' }});
-
-      const MODEL_COLORS = {{
-        'Gemini 4 Neon': '#2dd4bf',
-        'Gemini 4 Carbon': '#22d3ee',
-        'Gemini 4 Argon': '#38bdf8',
-        'Gemini Helium': '#f472b6',
-        'Gemini 4 Hydrogen': '#818cf8',
-        'Gemini 3.8 Flash': '#10b981',
-        'Claude Models': '#c084fc',
-        'Gemini Pro': '#f59e0b',
-        'GPT Models': '#06b6d4',
-        'Other': '#94a3b8'
-      }};
-
-      const activeModelsSet = new Set();
-      chartDays.forEach(d => {{
-        if (d.models) {{
-          Object.keys(d.models).forEach(m => {{
-            if (d.models[m] > 0) activeModelsSet.add(m);
-          }});
-        }}
-      }});
-      const canonicalOrder = ['Gemini 4 Neon', 'Gemini 4 Carbon', 'Gemini 4 Argon', 'Gemini Helium', 'Gemini 4 Hydrogen', 'Gemini 3.8 Flash', 'Claude Models', 'Gemini Pro', 'GPT Models', 'Other'];
-      let activeModels = canonicalOrder.filter(m => activeModelsSet.has(m));
-      activeModelsSet.forEach(m => {{
-        if (!activeModels.includes(m)) activeModels.push(m);
-      }});
-      if (!activeModels.length) {{
-        activeModels = ['Gemini 3.8 Flash'];
-      }}
-
-      // Update Trend Footer Stats
-      const footer = document.getElementById('trend-stats-footer') || document.getElementById('trend-summary-chips');
-      if (footer) {{
-        if (currentTrendDimension === 'models') {{
-          let modelChips = `
-            <div class="metric-chip highlight-cyan">${{t('todayUsage')}} <strong>${{formatNumber(todayStat.total_tokens)}}</strong> <span class="chip-sub">(${{todayStat.requests}}${{t('unitTimes')}})</span></div>
-          `;
-          activeModels.forEach(m => {{
-            const col = MODEL_COLORS[m] || '#94a3b8';
-            const mTotal = chartDays.reduce((sum, d) => sum + ((d.models && d.models[m]) ? d.models[m] : 0), 0);
-            const mPct = totalTok > 0 ? Math.round((mTotal / totalTok) * 100) : 0;
-            modelChips += `
-              <div class="metric-chip" style="border-color:${{col}}55">
-                <span style="color:${{col}};margin-right:2px">●</span> ${{m}} <strong>${{formatNumber(mTotal)}}</strong> <span class="chip-sub">(${{mPct}}%)</span>
-              </div>
-            `;
-          }});
-          const tailSummaryChips = isHourly
-            ? `
-              <div class="metric-chip">${{t('peakHour')}} <strong>${{formatNumber(maxDay.total_tokens)}}</strong> <span class="chip-sub">(${{maxDay.total_tokens > 0 ? (maxDay.hour || '-') : '-'}})</span></div>
-              <div class="metric-chip">${{t('hourlyAvg')}} <strong>${{formatNumber(avgTok)}}</strong></div>
-            `
-            : `
-              <div class="metric-chip">${{t('rangeTotal')}} <strong>${{formatNumber(totalTok)}}</strong></div>
-              <div class="metric-chip">${{t('dailyAvg')}} <strong>${{formatNumber(avgTok)}}</strong></div>
-            `;
-          modelChips += tailSummaryChips;
-          footer.innerHTML = modelChips;
-        }} else {{
-          const todayPrompt = todayStat.prompt_tokens || 0;
-          const todayCached = todayStat.cached_tokens || 0;
-          const todayOut = (todayStat.candidate_tokens || 0) || ((todayStat.thinking_tokens || 0) + (todayStat.output_tokens || 0));
-          const tailSummaryChips = isHourly
-            ? `
-              <div class="metric-chip">${{t('peakHour')}} <strong>${{formatNumber(maxDay.total_tokens)}}</strong> <span class="chip-sub">(${{maxDay.total_tokens > 0 ? (maxDay.hour || '-') : '-'}})</span></div>
-              <div class="metric-chip">${{t('hourlyAvg')}} <strong>${{formatNumber(avgTok)}}</strong></div>
-            `
-            : `
-              <div class="metric-chip">${{t('rangeTotal')}} <strong>${{formatNumber(totalTok)}}</strong></div>
-              <div class="metric-chip">${{t('dailyAvg')}} <strong>${{formatNumber(avgTok)}}</strong></div>
-            `;
-          footer.innerHTML = `
-            <div class="metric-chip highlight-cyan">${{t('todayUsage')}} <strong>${{formatNumber(todayStat.total_tokens)}}</strong> <span class="chip-sub">(${{todayStat.requests}}${{t('unitTimes')}})</span></div>
-            <div class="metric-chip" style="border-color:rgba(56,189,248,0.35)">读 <strong>${{formatNumber(todayPrompt)}}</strong></div>
-            <div class="metric-chip" style="border-color:rgba(168,85,247,0.35)">缓存 <strong>${{formatNumber(todayCached)}}</strong></div>
-            <div class="metric-chip" style="border-color:rgba(52,211,153,0.35)">写 <strong>${{formatNumber(todayOut)}}</strong></div>
-            ${{tailSummaryChips}}
-          `;
-        }}
-      }}
-
-      // Render SVG Chart
-      const wrapper = document.getElementById('trend-chart-wrapper') || document.getElementById('trend-chart-container');
-      if (!wrapper) return;
-
-      const svgW = 540;
-      const svgH = 160;
-      const padL = 48;
-      const padR = 15;
-      const padT = 18;
-      const padB = 25;
-      const plotW = svgW - padL - padR;
-      const plotH = svgH - padT - padB;
-
-      let maxVal = 1000;
-      if (currentTrendDimension === 'total') {{
-        maxVal = Math.max(...chartDays.map(d => d.total_tokens || 0), 1000);
-      }} else if (currentTrendDimension === 'models') {{
-        maxVal = Math.max(...chartDays.map(d => Math.max(...Object.values(d.models || {{}}), d.total_tokens || 0, 0)), 1000);
-      }} else if (currentTrendDimension === 'breakdown') {{
-        maxVal = Math.max(...chartDays.map(d => Math.max(d.total_tokens || 0, d.prompt_tokens || 0, d.cached_tokens || 0, d.candidate_tokens || 0)), 1000);
-      }} else {{
-        maxVal = Math.max(...chartDays.map(d => Math.max(d.prompt_tokens || 0, d.thinking_tokens || 0, d.output_tokens || 0)), 1000);
-      }}
-      const yMax = Math.ceil(maxVal * 1.15);
-      const minLift = 8; // minimum visual height in px for days with tokens > 0
-
-      function getY(val) {{
-        if (!val || val <= 0) return padT + plotH;
-        if (currentTrendScale === 'log') {{
-          const logVal = Math.log10(Math.max(1, val));
-          const logMax = Math.log10(Math.max(10, yMax));
-          const ratio = Math.max(0, Math.min(1, logVal / logMax));
-          return padT + plotH - (minLift + (plotH - minLift) * ratio);
-        }} else {{
-          const ratio = val / yMax;
-          return padT + plotH - (minLift + (plotH - minLift) * ratio);
-        }}
-      }}
-
-      const points = chartDays.map((d, i) => {{
-        const x = chartDays.length > 1 ? padL + (i * (plotW / (chartDays.length - 1))) : padL + plotW / 2;
-        const yTotal = getY(d.total_tokens || 0);
-        const yPrompt = getY(d.prompt_tokens || 0);
-        const yCached = getY(d.cached_tokens || 0);
-        const yCandidate = getY((d.candidate_tokens || 0) || ((d.thinking_tokens || 0) + (d.output_tokens || 0)));
-        const yThinking = getY(d.thinking_tokens || 0);
-        const yOutput = getY(d.output_tokens || 0);
-        const yModels = {{}};
-        activeModels.forEach(m => {{
-          yModels[m] = getY((d.models && d.models[m]) ? d.models[m] : 0);
-        }});
-        return {{ x, yTotal, yPrompt, yCached, yCandidate, yThinking, yOutput, yModels, d }};
-      }});
-
-      window._trendPoints = points;
-
-      function formatYLabel(num) {{
-        if (num >= 1000000) return (num / 1000000).toFixed(1) + 'M';
-        if (num >= 1000) return (num / 1000).toFixed(0) + 'k';
-        return String(Math.round(num));
-      }}
-
-      function buildSmoothPath(pts, yKey) {{
-        if (!pts || !pts.length) return '';
-        if (pts.length === 1) return `M ${{pts[0].x}} ${{pts[0][yKey]}}`;
-        let path = `M ${{pts[0].x}} ${{pts[0][yKey]}}`;
-        for (let i = 0; i < pts.length - 1; i++) {{
-          const p0 = pts[i];
-          const p1 = pts[i + 1];
-          const cpX = (p0.x + p1.x) / 2;
-          path += ` C ${{cpX}} ${{p0[yKey]}}, ${{cpX}} ${{p1[yKey]}}, ${{p1.x}} ${{p1[yKey]}}`;
-        }}
-        return path;
-      }}
-
-      function buildSmoothPathForModel(pts, modelName) {{
-        if (!pts || !pts.length) return '';
-        if (pts.length === 1) return `M ${{pts[0].x}} ${{pts[0].yModels[modelName]}}`;
-        let path = `M ${{pts[0].x}} ${{pts[0].yModels[modelName]}}`;
-        for (let i = 0; i < pts.length - 1; i++) {{
-          const p0 = pts[i];
-          const p1 = pts[i + 1];
-          const cpX = (p0.x + p1.x) / 2;
-          path += ` C ${{cpX}} ${{p0.yModels[modelName]}}, ${{cpX}} ${{p1.yModels[modelName]}}, ${{p1.x}} ${{p1.yModels[modelName]}}`;
-        }}
-        return path;
-      }}
-
-      let linesSvg = '';
-      let legendSvg = '';
-
-      if (currentTrendDimension === 'total') {{
-        const pathTotal = buildSmoothPath(points, 'yTotal');
-        const areaTotal = points.length ? `${{pathTotal}} L ${{points[points.length - 1].x}} ${{padT + plotH}} L ${{points[0].x}} ${{padT + plotH}} Z` : '';
-        linesSvg = `
-          ${{areaTotal ? `<path d="${{areaTotal}}" fill="url(#trendAreaGrad)"/>` : ''}}
-          ${{pathTotal ? `<path d="${{pathTotal}}" fill="none" stroke="#38bdf8" stroke-width="2.5" stroke-linecap="round" filter="url(#glow)"/>` : ''}}
-        `;
-        legendSvg = `
-          <g class="chart-legend" transform="translate(${{padL + 6}}, ${{padT - 6}})">
-            <circle cx="4" cy="4" r="3.5" fill="#38bdf8"/>
-            <text x="12" y="7" fill="#94a3b8" font-size="9" font-family="'JetBrains Mono', monospace">${{t('dimTotal')}} (Total)</text>
-          </g>
-        `;
-      }} else if (currentTrendDimension === 'models') {{
-        const pathTotal = buildSmoothPath(points, 'yTotal');
-        let modelPathsHtml = '';
-        activeModels.forEach(m => {{
-          const col = MODEL_COLORS[m] || '#94a3b8';
-          const pathM = buildSmoothPathForModel(points, m);
-          if (pathM) {{
-            modelPathsHtml += `<path d="${{pathM}}" fill="none" stroke="${{col}}" stroke-width="2.2" stroke-linecap="round" filter="url(#glow)"/>`;
-          }}
-        }});
-        linesSvg = `
-          ${{pathTotal ? `<path d="${{pathTotal}}" fill="none" stroke="#64748b" stroke-width="1.2" stroke-dasharray="3,3"/>` : ''}}
-          ${{modelPathsHtml}}
-        `;
-
-        let legendItems = '';
-        let curX = 4;
-        activeModels.forEach(m => {{
-          const col = MODEL_COLORS[m] || '#94a3b8';
-          legendItems += `
-            <circle cx="${{curX}}" cy="4" r="3" fill="${{col}}"/>
-            <text x="${{curX + 6}}" y="7" fill="${{col}}" font-size="8.5" font-family="'JetBrains Mono', monospace">${{m}}</text>
-          `;
-          curX += m.length * 6.0 + 16;
-        }});
-        legendItems += `
-          <line x1="${{curX}}" y1="4" x2="${{curX + 12}}" y2="4" stroke="#64748b" stroke-dasharray="2,2"/>
-          <text x="${{curX + 16}}" y="7" fill="#94a3b8" font-size="8.5" font-family="'JetBrains Mono', monospace">${{t('dimTotal') || '总计'}}</text>
-        `;
-        legendSvg = `
-          <g class="chart-legend" transform="translate(${{padL + 6}}, ${{padT - 6}})">
-            ${{legendItems}}
-          </g>
-        `;
-      }} else if (currentTrendDimension === 'breakdown') {{
-        const pathPrompt = buildSmoothPath(points, 'yPrompt');
-        const pathCached = buildSmoothPath(points, 'yCached');
-        const pathCandidate = buildSmoothPath(points, 'yCandidate');
-        const pathTotal = buildSmoothPath(points, 'yTotal');
-        linesSvg = `
-          ${{pathTotal ? `<path d="${{pathTotal}}" fill="none" stroke="#64748b" stroke-width="1.2" stroke-dasharray="3,3"/>` : ''}}
-          ${{pathPrompt ? `<path d="${{pathPrompt}}" fill="none" stroke="#38bdf8" stroke-width="2.2" stroke-linecap="round" filter="url(#glow)"/>` : ''}}
-          ${{pathCached ? `<path d="${{pathCached}}" fill="none" stroke="#a855f7" stroke-width="2.2" stroke-linecap="round" filter="url(#glow)"/>` : ''}}
-          ${{pathCandidate ? `<path d="${{pathCandidate}}" fill="none" stroke="#34d399" stroke-width="2.2" stroke-linecap="round" filter="url(#glow)"/>` : ''}}
-        `;
-        legendSvg = `
-          <g class="chart-legend" transform="translate(${{padL + 6}}, ${{padT - 6}})">
-            <circle cx="4" cy="4" r="3" fill="#38bdf8"/>
-            <text x="11" y="7" fill="#38bdf8" font-size="8.5" font-family="'JetBrains Mono', monospace">读 Prompt</text>
-            <circle cx="76" cy="4" r="3" fill="#a855f7"/>
-            <text x="83" y="7" fill="#c084fc" font-size="8.5" font-family="'JetBrains Mono', monospace">缓存 Cache</text>
-            <circle cx="152" cy="4" r="3" fill="#34d399"/>
-            <text x="159" y="7" fill="#34d399" font-size="8.5" font-family="'JetBrains Mono', monospace">写 Output</text>
-            <line x1="225" y1="4" x2="237" y2="4" stroke="#64748b" stroke-dasharray="2,2"/>
-            <text x="241" y="7" fill="#94a3b8" font-size="8.5" font-family="'JetBrains Mono', monospace">总计 Total</text>
-          </g>
-        `;
-      }} else {{
-        const pathPrompt = buildSmoothPath(points, 'yPrompt');
-        const pathThinking = buildSmoothPath(points, 'yThinking');
-        const pathOutput = buildSmoothPath(points, 'yOutput');
-        linesSvg = `
-          ${{pathPrompt ? `<path d="${{pathPrompt}}" fill="none" stroke="#38bdf8" stroke-width="1.5" stroke-dasharray="2,2"/>` : ''}}
-          ${{pathThinking ? `<path d="${{pathThinking}}" fill="none" stroke="#c084fc" stroke-width="2.2" stroke-linecap="round" filter="url(#glow)"/>` : ''}}
-          ${{pathOutput ? `<path d="${{pathOutput}}" fill="none" stroke="#34d399" stroke-width="2.2" stroke-linecap="round" filter="url(#glow)"/>` : ''}}
-        `;
-        legendSvg = `
-          <g class="chart-legend" transform="translate(${{padL + 6}}, ${{padT - 6}})">
-            <circle cx="4" cy="4" r="3" fill="#c084fc"/>
-            <text x="11" y="7" fill="#c084fc" font-size="8.5" font-family="'JetBrains Mono', monospace">思考 Thinking</text>
-            <circle cx="92" cy="4" r="3" fill="#34d399"/>
-            <text x="99" y="7" fill="#34d399" font-size="8.5" font-family="'JetBrains Mono', monospace">纯输出 Output</text>
-            <line x1="185" y1="4" x2="197" y2="4" stroke="#38bdf8" stroke-dasharray="2,2"/>
-            <text x="201" y="7" fill="#38bdf8" font-size="8.5" font-family="'JetBrains Mono', monospace">输入 Prompt</text>
-          </g>
-        `;
-      }}
-
-      const yMid = padT + plotH / 2;
-      const yBottom = padT + plotH;
-      const yTop = padT;
-
-      let xLabelsSvg = '';
-      if (isHourly) {{
-        const step = Math.max(1, Math.ceil((chartDays.length - 1) / 5));
-        const highlightIdx = chartDays.findIndex(item => item.hour === currentHourKey);
-        chartDays.forEach((d, i) => {{
-          const isHighlight = (d.hour === currentHourKey);
-          const pt = points[i];
-          if (isHighlight) {{
-            const anchor = pt.x > (svgW - 35) ? 'end' : (pt.x < 55 ? 'start' : 'middle');
-            xLabelsSvg += `<text x="${{pt.x}}" y="${{yBottom + 16}}" fill="#06b6d4" font-weight="700" font-size="9" font-family="'JetBrains Mono', monospace" text-anchor="${{anchor}}">${{d.hour}}(${{t('nowSubLabel')}})</text>`;
-          }} else if ((i % step === 0 || i === chartDays.length - 1) && (highlightIdx < 0 || Math.abs(i - highlightIdx) >= Math.max(1, Math.ceil(step / 2)))) {{
-            xLabelsSvg += `<text x="${{pt.x}}" y="${{yBottom + 16}}" fill="#64748b" font-size="9" font-family="'JetBrains Mono', monospace" text-anchor="middle">${{d.hour}}</text>`;
-          }}
-        }});
-      }} else {{
-        const step = Math.max(1, Math.floor(chartDays.length / 5));
-        chartDays.forEach((d, i) => {{
-          const isToday = (d.date === todayDate);
-          if (isToday) {{
-            const pt = points[i];
-            const label = d.date.slice(5); // MM-DD
-            xLabelsSvg += `<text x="${{pt.x}}" y="${{yBottom + 16}}" fill="#06b6d4" font-weight="700" font-size="9" font-family="'JetBrains Mono', monospace" text-anchor="middle">${{label}}(${{t('todaySubLabel')}})</text>`;
-          }} else if (i % step === 0 || i === chartDays.length - 1) {{
-            const pt = points[i];
-            const label = d.date.slice(5); // MM-DD
-            xLabelsSvg += `<text x="${{pt.x}}" y="${{yBottom + 16}}" fill="#64748b" font-size="9" font-family="'JetBrains Mono', monospace" text-anchor="middle">${{label}}</text>`;
-          }}
-        }});
-      }}
-
-      let yLabelsSvg = '';
-      if (currentTrendScale === 'log') {{
-        yLabelsSvg = `
-          <text x="${{padL - 8}}" y="${{yTop + 4}}" fill="#64748b" font-size="9" font-family="'JetBrains Mono', monospace" text-anchor="end">${{formatYLabel(yMax)}}</text>
-          <text x="${{padL - 8}}" y="${{padT + plotH * 0.45 + 3}}" fill="#64748b" font-size="9" font-family="'JetBrains Mono', monospace" text-anchor="end">100k</text>
-          <text x="${{padL - 8}}" y="${{padT + plotH * 0.75 + 3}}" fill="#64748b" font-size="9" font-family="'JetBrains Mono', monospace" text-anchor="end">1k</text>
-          <text x="${{padL - 8}}" y="${{yBottom + 3}}" fill="#64748b" font-size="9" font-family="'JetBrains Mono', monospace" text-anchor="end">0</text>
-        `;
-      }} else {{
-        yLabelsSvg = `
-          <text x="${{padL - 8}}" y="${{yTop + 4}}" fill="#64748b" font-size="9" font-family="'JetBrains Mono', monospace" text-anchor="end">${{formatYLabel(yMax)}}</text>
-          <text x="${{padL - 8}}" y="${{yMid + 3}}" fill="#64748b" font-size="9" font-family="'JetBrains Mono', monospace" text-anchor="end">${{formatYLabel(yMax / 2)}}</text>
-          <text x="${{padL - 8}}" y="${{yBottom + 3}}" fill="#64748b" font-size="9" font-family="'JetBrains Mono', monospace" text-anchor="end">0</text>
-        `;
-      }}
-
-      let circlesSvg = '';
-      let todayBadgeSvg = '';
-      points.forEach(p => {{
-        const isHighlight = isHourly ? (p.d.hour === currentHourKey) : (p.d.date === todayDate);
-        const hasData = (p.d.total_tokens > 0);
-        const mDataAttr = encodeURIComponent(JSON.stringify(p.d.models || {{}}));
-        const hourAttr = isHourly ? ` data-hour="${{p.d.hour || ''}}"` : '';
-        if (isHighlight) {{
-          circlesSvg += `
-            <circle cx="${{p.x}}" cy="${{p.yTotal}}" r="5" fill="#06b6d4" stroke="#ffffff" stroke-width="2" class="trend-point today-point"
-                    data-date="${{p.d.date}}"${{hourAttr}}
-                    data-tokens="${{p.d.total_tokens}}"
-                    data-reqs="${{p.d.requests}}"
-                    data-prompt="${{p.d.prompt_tokens}}"
-                    data-cached="${{p.d.cached_tokens || 0}}"
-                    data-candidate="${{p.d.candidate_tokens || 0}}"
-                    data-thinking="${{p.d.thinking_tokens}}"
-                    data-output="${{p.d.output_tokens}}"
-                    data-models="${{mDataAttr}}"
-                    data-istoday="1"
-                    onmouseenter="showHeatmapTooltip(event, this)"
-                    onmousemove="moveHeatmapTooltip(event)"
-                    onmouseleave="hideHeatmapTooltip()">
-            </circle>
-          `;
-          const badgeX = Math.min(svgW - 25, Math.max(50, p.x));
-          const textAnchor = p.x > (svgW - 70) ? 'end' : (p.x < 70 ? 'start' : 'middle');
-          const badgeY = Math.max(14, p.yTotal - 10);
-          todayBadgeSvg = `
-            <text x="${{badgeX}}" y="${{badgeY}}" fill="#06b6d4" font-size="10" font-weight="700" font-family="'JetBrains Mono', monospace" text-anchor="${{textAnchor}}" filter="url(#glow)">${{isHourly ? t('nowDot') : t('todayDot')}}${{formatNumber(p.d.total_tokens)}}</text>
-          `;
-        }} else if (hasData) {{
-          circlesSvg += `
-            <circle cx="${{p.x}}" cy="${{p.yTotal}}" r="4" fill="#38bdf8" stroke="#090d16" stroke-width="2" class="trend-point has-data"
-                    data-date="${{p.d.date}}"${{hourAttr}}
-                    data-tokens="${{p.d.total_tokens}}"
-                    data-reqs="${{p.d.requests}}"
-                    data-prompt="${{p.d.prompt_tokens}}"
-                    data-cached="${{p.d.cached_tokens || 0}}"
-                    data-candidate="${{p.d.candidate_tokens || 0}}"
-                    data-thinking="${{p.d.thinking_tokens}}"
-                    data-output="${{p.d.output_tokens}}"
-                    data-models="${{mDataAttr}}"
-                    data-istoday="0"
-                    onmouseenter="showHeatmapTooltip(event, this)"
-                    onmousemove="moveHeatmapTooltip(event)"
-                    onmouseleave="hideHeatmapTooltip()">
-            </circle>
-          `;
-        }} else {{
-          circlesSvg += `
-            <circle cx="${{p.x}}" cy="${{p.yTotal}}" r="2" fill="rgba(148, 163, 184, 0.35)" stroke="#090d16" stroke-width="1" class="trend-point no-data"
-                    data-date="${{p.d.date}}"${{hourAttr}}
-                    data-tokens="${{p.d.total_tokens}}"
-                    data-reqs="${{p.d.requests}}"
-                    data-prompt="${{p.d.prompt_tokens}}"
-                    data-cached="${{p.d.cached_tokens || 0}}"
-                    data-candidate="${{p.d.candidate_tokens || 0}}"
-                    data-thinking="${{p.d.thinking_tokens}}"
-                    data-output="${{p.d.output_tokens}}"
-                    data-models="${{mDataAttr}}"
-                    data-istoday="0"
-                    onmouseenter="showHeatmapTooltip(event, this)"
-                    onmousemove="moveHeatmapTooltip(event)"
-                    onmouseleave="hideHeatmapTooltip()">
-            </circle>
-          `;
-        }}
-      }});
-
-      wrapper.innerHTML = `
-        <svg class="trend-chart-svg" viewBox="0 0 ${{svgW}} ${{svgH}}" preserveAspectRatio="none"
-             onmousemove="handleTrendChartHover(event)" onmouseleave="handleTrendChartLeave()">
-          <defs>
-            <linearGradient id="trendAreaGrad" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.3"/>
-              <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.0"/>
-            </linearGradient>
-            <filter id="glow" x="-20%" y="-20%" width="140%" height="140%">
-              <feGaussianBlur stdDeviation="3" result="coloredBlur"/>
-              <feMerge>
-                <feMergeNode in="coloredBlur"/>
-                <feMergeNode in="SourceGraphic"/>
-              </feMerge>
-            </filter>
-          </defs>
-
-          <!-- Grid Lines -->
-          <line x1="${{padL}}" y1="${{yTop}}" x2="${{padL + plotW}}" y2="${{yTop}}" stroke="rgba(255,255,255,0.06)" stroke-dasharray="3,3"/>
-          <line x1="${{padL}}" y1="${{yMid}}" x2="${{padL + plotW}}" y2="${{yMid}}" stroke="rgba(255,255,255,0.06)" stroke-dasharray="3,3"/>
-          <line x1="${{padL}}" y1="${{yBottom}}" x2="${{padL + plotW}}" y2="${{yBottom}}" stroke="rgba(255,255,255,0.1)"/>
-
-          <!-- Y-Axis Labels -->
-          ${{yLabelsSvg}}
-
-          <!-- X-Axis Labels -->
-          ${{xLabelsSvg}}
-
-          <!-- Legend -->
-          ${{legendSvg}}
-
-          <!-- Area & Line Curves -->
-          ${{linesSvg}}
-
-          <!-- Vertical Hover Tracking Guide Line -->
-          <line id="trend-hover-line" x1="0" y1="${{padT}}" x2="0" y2="${{padT + plotH}}" stroke="rgba(56, 189, 248, 0.5)" stroke-width="1.5" stroke-dasharray="2,2" style="opacity:0;pointer-events:none;transition:opacity 0.15s ease"/>
-
-          <!-- Data Points & Today Badge -->
-          ${{circlesSvg}}
-          ${{todayBadgeSvg}}
-        </svg>
-      `;
-    }}
-
-    function handleTrendChartHover(event) {{
-      if (!window._trendPoints || !window._trendPoints.length) return;
-      const svg = event.currentTarget;
-      const rect = svg.getBoundingClientRect();
-      const mouseX = ((event.clientX - rect.left) / rect.width) * 540;
-      let closest = window._trendPoints[0];
-      let minDiff = Math.abs(mouseX - closest.x);
-      for (let i = 1; i < window._trendPoints.length; i++) {{
-        const diff = Math.abs(mouseX - window._trendPoints[i].x);
-        if (diff < minDiff) {{
-          minDiff = diff;
-          closest = window._trendPoints[i];
-        }}
-      }}
-      const hoverLine = document.getElementById('trend-hover-line');
-      if (hoverLine) {{
-        hoverLine.setAttribute('x1', closest.x);
-        hoverLine.setAttribute('x2', closest.x);
-        hoverLine.style.opacity = '1';
-      }}
-      const pt = document.querySelector(`.trend-point[data-date="${{closest.d.date}}"]`);
-      if (pt) {{
-        showHeatmapTooltip(event, pt);
-      }}
-    }}
-
-    function handleTrendChartLeave() {{
-      const hoverLine = document.getElementById('trend-hover-line');
-      if (hoverLine) hoverLine.style.opacity = '0';
-      hideHeatmapTooltip();
-    }}
-
-    // Heatmap Tooltip
-    const tooltip = document.getElementById('heatmap-tooltip');
-    function showHeatmapTooltip(event, el) {{
-      const d = el.getAttribute('data-date');
+    function showHeatmapTooltip(event, el) {
+      const d = el.getAttribute('data-date') || '';
       const hourKey = el.getAttribute('data-hour') || '';
       const isHourly = Boolean(hourKey);
       const isToday = el.getAttribute('data-istoday') === '1';
-      const headerText = isHourly ? `${{d}}–${{hourKey.slice(0, 2)}}:59` : d;
+      const headerText = isHourly ? `${d}–${hourKey.slice(0, 2)}:59` : d;
       const subLabel = isHourly ? t('nowSubLabel') : t('todaySubLabel');
-      const dateHeader = isToday ? `${{headerText}} <span style="color:var(--accent-cyan);font-weight:700">(${{subLabel}})</span>` : headerText;
+      const dateHeader = isToday ? `${escAttr(headerText)} <span style="color:var(--accent)">(${subLabel})</span>` : escAttr(headerText);
+
       const tok = parseInt(el.getAttribute('data-tokens') || '0', 10);
       const req = parseInt(el.getAttribute('data-reqs') || '0', 10);
       const prompt = parseInt(el.getAttribute('data-prompt') || '0', 10);
@@ -6827,323 +5671,461 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
       const out = parseInt(el.getAttribute('data-output') || '0', 10);
 
       let modelsData = null;
-      try {{
+      try {
         const rawM = el.getAttribute('data-models');
-        if (rawM) {{
-          modelsData = JSON.parse(decodeURIComponent(rawM));
-        }}
-      }} catch (e) {{}}
-      if (!modelsData && window._trendPoints) {{
-        const ptMatch = window._trendPoints.find(p => p.d.date === d);
-        if (ptMatch && ptMatch.d && ptMatch.d.models) {{
-          modelsData = ptMatch.d.models;
-        }}
-      }}
+        if (rawM) modelsData = JSON.parse(decodeURIComponent(rawM));
+      } catch (_) {}
 
       let modelsHtml = '';
-      if (modelsData) {{
-        const mEntries = Object.entries(modelsData).filter(([_, v]) => v > 0).sort((a, b) => b[1] - a[1]);
-        if (mEntries.length > 0) {{
-          modelsHtml += `<div style="margin-top:0.35rem;padding-top:0.25rem;border-top:1px solid rgba(255,255,255,0.08)">`;
-          modelsHtml += `<div style="font-size:0.75rem;color:var(--text-muted);margin-bottom:2px">${{t('modelDist') || '模型分布'}}:</div>`;
-          const mColors = {{
-            'Gemini 4 Neon': '#2dd4bf',
-            'Gemini 4 Carbon': '#22d3ee',
-            'Gemini 4 Argon': '#38bdf8',
-            'Gemini Helium': '#f472b6',
-            'Gemini 4 Hydrogen': '#818cf8',
-            'Gemini 3.8 Flash': '#10b981',
-            'Claude Models': '#c084fc',
-            'Gemini Pro': '#f59e0b',
-            'GPT Models': '#06b6d4',
-            'Other': '#94a3b8'
-          }};
-          mEntries.forEach(([mName, mVal]) => {{
-            const col = mColors[mName] || '#94a3b8';
-            const mPct = tok > 0 ? Math.round((mVal / tok) * 100) : 0;
-            modelsHtml += `
-              <div style="display:flex;justify-content:space-between;gap:1.2rem;margin-bottom:2px">
-                <span style="color:${{col}};display:flex;align-items:center;gap:4px">
-                  <span style="width:6px;height:6px;border-radius:50%;background:${{col}};display:inline-block"></span>${{mName}}:
-                </span>
-                <span><strong style="color:${{col}}">${{formatNumber(mVal)}}</strong> <span style="color:var(--text-muted);font-size:0.72rem">(${{mPct}}%)</span></span>
-              </div>
-            `;
-          }});
-          modelsHtml += `</div>`;
-        }}
-      }}
+      if (modelsData) {
+        const mEntries = Object.entries(modelsData).filter(([, v]) => v > 0).sort((a, b) => b[1] - a[1]);
+        if (mEntries.length) {
+          modelsHtml = `<div class="tt-section"><div class="tt-section-label">${t('modelDist')}</div>` +
+            mEntries.map(([mName, mVal]) => {
+              const col = MODEL_COLORS[mName] || 'var(--series-other)';
+              const mPct = tok > 0 ? Math.round((mVal / tok) * 100) : 0;
+              return `<div class="tt-row"><span style="display:inline-flex;align-items:center;gap:4px;"><span class="legend-dot" style="background:${col}"></span>${escAttr(mName)}</span><strong>${formatNumber(mVal)} <span style="color:var(--text-muted);font-weight:400">(${mPct}%)</span></strong></div>`;
+            }).join('') + `</div>`;
+        }
+      }
 
       let hostsHtml = '';
-      if (currentAccount === 'all' && Array.isArray(data.remote_peers) && data.remote_peers.length > 0 && tok > 0) {{
+      if (currentAccount === 'all' && Array.isArray(data.remote_peers) && data.remote_peers.length > 0 && tok > 0) {
         const hostRows = [];
         const localDay = isHourly
-          ? ((data.local_totals_today_hourly && data.local_totals_today_hourly[hourKey]) ? data.local_totals_today_hourly[hourKey] : null)
-          : ((data.local_totals_calendar && data.local_totals_calendar[d]) ? data.local_totals_calendar[d] : null);
-        if (localDay && localDay.total_tokens > 0) {{
-          hostRows.push([t('localHostLabel'), localDay.total_tokens, '#38bdf8']);
-        }}
-        data.remote_peers.forEach(p => {{
+          ? ((data.local_totals_today_hourly && data.local_totals_today_hourly[hourKey]) || null)
+          : ((data.local_totals_calendar && data.local_totals_calendar[d]) || null);
+        if (localDay && localDay.total_tokens > 0) hostRows.push([t('localHostLabel'), localDay.total_tokens, 'var(--pool-gemini)']);
+        data.remote_peers.forEach(p => {
           const pDay = isHourly
-            ? ((p.today_hourly && p.today_hourly[hourKey]) ? p.today_hourly[hourKey] : null)
-            : ((p.calendar_stats && p.calendar_stats[d]) ? p.calendar_stats[d] : null);
-          if (pDay && pDay.total_tokens > 0) {{
-            hostRows.push([p.label || p.id, pDay.total_tokens, '#34d399']);
-          }}
-        }});
-        if (hostRows.length > 0) {{
-          hostsHtml += `<div style="margin-top:0.35rem;padding-top:0.25rem;border-top:1px solid rgba(255,255,255,0.08)">`;
-          hostsHtml += `<div style="font-size:0.75rem;color:var(--text-muted);margin-bottom:2px">${{t('hostDist')}}:</div>`;
-          hostRows.forEach(([hName, hVal, hCol]) => {{
-            const hPct = tok > 0 ? Math.round((hVal / tok) * 100) : 0;
-            hostsHtml += `
-              <div style="display:flex;justify-content:space-between;gap:1.2rem;margin-bottom:2px">
-                <span style="color:${{hCol}};display:flex;align-items:center;gap:4px">
-                  <span style="width:6px;height:6px;border-radius:50%;background:${{hCol}};display:inline-block"></span>${{escAttr(hName)}}:
-                </span>
-                <span><strong style="color:${{hCol}}">${{formatNumber(hVal)}}</strong> <span style="color:var(--text-muted);font-size:0.72rem">(${{hPct}}%)</span></span>
-              </div>
-            `;
-          }});
-          hostsHtml += `</div>`;
-        }}
-      }}
+            ? ((p.today_hourly && p.today_hourly[hourKey]) || null)
+            : ((p.calendar_stats && p.calendar_stats[d]) || null);
+          if (pDay && pDay.total_tokens > 0) hostRows.push([p.label || p.id, pDay.total_tokens, 'var(--status-green)']);
+        });
+        if (hostRows.length) {
+          hostsHtml = `<div class="tt-section"><div class="tt-section-label">${t('hostDist')}</div>` +
+            hostRows.map(([hName, hVal, hCol]) => {
+              const hPct = tok > 0 ? Math.round((hVal / tok) * 100) : 0;
+              return `<div class="tt-row"><span style="display:inline-flex;align-items:center;gap:4px;"><span class="legend-dot" style="background:${hCol}"></span>${escAttr(hName)}</span><strong>${formatNumber(hVal)} (${hPct}%)</strong></div>`;
+            }).join('') + `</div>`;
+        }
+      }
 
-      tooltip.innerHTML = `
-        <div style="font-weight:700;color:#fff;margin-bottom:0.35rem;border-bottom:1px solid rgba(255,255,255,0.1);padding-bottom:0.25rem">${{dateHeader}}</div>
-        <div style="display:flex;justify-content:space-between;gap:1.2rem;margin-bottom:2px">
-          <span style="color:var(--text-muted)">${{t('thTotal')}}:</span>
-          <strong style="color:var(--accent-blue)">${{formatNumber(tok)}}</strong>
-        </div>
-        <div style="display:flex;justify-content:space-between;gap:1.2rem;margin-bottom:2px">
-          <span style="color:var(--text-muted)">${{t('thRequests')}}:</span>
-          <strong>${{req}}</strong>
-        </div>
-        <div style="display:flex;justify-content:space-between;gap:1.2rem;margin-bottom:2px">
-          <span style="color:var(--text-muted);display:flex;align-items:center;gap:4px"><span style="width:6px;height:6px;border-radius:50%;background:#38bdf8;display:inline-block"></span>${{t('thPrompt')}}:</span>
-          <span>${{formatNumber(prompt)}}</span>
-        </div>
-        <div style="display:flex;justify-content:space-between;gap:1.2rem;margin-bottom:2px">
-          <span style="color:var(--text-muted);display:flex;align-items:center;gap:4px"><span style="width:6px;height:6px;border-radius:50%;background:#a855f7;display:inline-block"></span>${{t('thCached')}}:</span>
-          <span style="color:#c084fc;font-weight:600">${{formatNumber(cached)}}</span>
-        </div>
-        <div style="display:flex;justify-content:space-between;gap:1.2rem;margin-bottom:2px">
-          <span style="color:var(--text-muted);display:flex;align-items:center;gap:4px"><span style="width:6px;height:6px;border-radius:50%;background:#34d399;display:inline-block"></span>${{t('thOutput')}}:</span>
-          <span>${{formatNumber(candidate || (think + out))}}</span>
-        </div>
-        <div style="display:flex;justify-content:space-between;gap:1.2rem;margin-bottom:2px;padding-left:10px">
-          <span style="color:var(--text-muted)">└ ${{t('thThinking')}}:</span>
-          <span style="color:#c084fc">${{formatNumber(think)}}</span>
-        </div>
-        <div style="display:flex;justify-content:space-between;gap:1.2rem;padding-left:10px">
-          <span style="color:var(--text-muted)">└ 纯输出 (Out):</span>
-          <span>${{formatNumber(out)}}</span>
-        </div>
-        ${{hostsHtml}}
-        ${{modelsHtml}}
+      const html = `
+        <div class="tt-title">${dateHeader}</div>
+        <div class="tt-row"><span>${t('thTotal')}</span><strong>${formatNumber(tok)}</strong></div>
+        <div class="tt-row"><span>${t('thRequests')}</span><strong>${req}</strong></div>
+        <div class="tt-row"><span>${t('thPrompt')}</span><strong>${formatNumber(prompt)}</strong></div>
+        <div class="tt-row"><span>${t('thCached')}</span><strong style="color:var(--series-cached)">${formatNumber(cached)}</strong></div>
+        <div class="tt-row"><span>${t('thOutput')}</span><strong>${formatNumber(candidate || (think + out))}</strong></div>
+        <div class="tt-row" style="padding-left:8px;"><span>${t('thThinking')}</span><strong style="color:var(--series-thinking)">${formatNumber(think)}</strong></div>
+        <div class="tt-row" style="padding-left:8px;"><span>${t('pureOutLbl')}</span><strong>${formatNumber(out)}</strong></div>
+        ${hostsHtml}${modelsHtml}
       `;
-      tooltip.style.display = 'block';
-      moveHeatmapTooltip(event);
-    }}
+      showTooltipHtml(event, html);
+    }
 
-    function moveHeatmapTooltip(event) {{
-      const pad = 14;
-      const tipWidth = tooltip.offsetWidth || 230;
-      const tipHeight = tooltip.offsetHeight || 200;
+    // =========================================
+    // Persistent Morphing Monotone Spline Chart
+    // =========================================
+    const CHART_SAMPLES = 48, SVG_W = 560, SVG_H = 146, PAD_L = 44, PAD_R = 12, PAD_T = 10, PAD_B = 22;
+    const PLOT_W = SVG_W - PAD_L - PAD_R, PLOT_H = SVG_H - PAD_T - PAD_B, BASE_Y = PAD_T + PLOT_H;
+    const SAMPLE_XS = Array.from({ length: CHART_SAMPLES }, (_, i) => PAD_L + (i / (CHART_SAMPLES - 1)) * PLOT_W);
+    const MAX_SERIES_POOL = 10;
+    let morphState = { rafId: 0, liveYs: [], rawDays: [], seriesDefs: [], yMax: 1000, isHourly: false };
 
-      let left = event.clientX + pad;
-      let top = event.clientY + pad;
+    function resampleArray(arr, targetCount) {
+      if (!arr.length) return new Array(targetCount).fill(0);
+      if (arr.length === 1) return new Array(targetCount).fill(arr[0]);
+      const out = [];
+      for (let i = 0; i < targetCount; i++) {
+        const pos = (i / (targetCount - 1)) * (arr.length - 1);
+        const lo = Math.floor(pos), hi = Math.min(arr.length - 1, lo + 1);
+        out.push(arr[lo] + (arr[hi] - arr[lo]) * (pos - lo));
+      }
+      return out;
+    }
 
-      // Flip horizontally if overflowing right edge
-      if (left + tipWidth > window.innerWidth - 12) {{
-        left = event.clientX - tipWidth - pad;
-      }}
-      // Clamp to left screen edge
-      if (left < 12) {{
-        left = 12;
-      }}
+    function monotoneSplinePath(xs, ys) {
+      const n = xs.length;
+      if (n < 2) return '';
+      const dx = [], dy = [], m = [], c = new Array(n).fill(0);
+      for (let i = 0; i < n - 1; i++) { dx.push(xs[i + 1] - xs[i]); dy.push(ys[i + 1] - ys[i]); m.push(dx[i] === 0 ? 0 : dy[i] / dx[i]); }
+      c[0] = m[0]; c[n - 1] = m[n - 2];
+      for (let i = 1; i < n - 1; i++) c[i] = (m[i - 1] * m[i] <= 0) ? 0 : (m[i - 1] + m[i]) / 2;
+      for (let i = 0; i < n - 1; i++) {
+        if (Math.abs(m[i]) < 1e-6) { c[i] = 0; c[i + 1] = 0; }
+        else { const a = c[i] / m[i], b = c[i + 1] / m[i], s = a * a + b * b; if (s > 9) { const k = 3 / Math.sqrt(s); c[i] = k * a * m[i]; c[i + 1] = k * b * m[i]; } }
+      }
+      let d = `M ${xs[0].toFixed(2)} ${ys[0].toFixed(2)}`;
+      for (let i = 0; i < n - 1; i++) {
+        const h = dx[i] / 3;
+        d += ` C ${(xs[i] + h).toFixed(2)} ${(ys[i] + c[i] * h).toFixed(2)}, ${(xs[i + 1] - h).toFixed(2)} ${(ys[i + 1] - c[i + 1] * h).toFixed(2)}, ${xs[i + 1].toFixed(2)} ${ys[i + 1].toFixed(2)}`;
+      }
+      return d;
+    }
 
-      // Flip vertically if overflowing bottom edge
-      if (top + tipHeight > window.innerHeight - 12) {{
-        top = event.clientY - tipHeight - pad;
-      }}
-      // Clamp to top screen edge
-      if (top < 12) {{
-        top = 12;
-      }}
+    function valueToY(v, yMax) {
+      if (!v || v <= 0) return BASE_Y;
+      const ratio = currentTrendScale === 'log'
+        ? Math.log10(Math.max(1, v)) / Math.log10(Math.max(10, yMax))
+        : v / yMax;
+      return BASE_Y - Math.max(0, Math.min(1, ratio)) * PLOT_H;
+    }
 
-      tooltip.style.left = left + 'px';
-      tooltip.style.top = top + 'px';
-    }}
+    function formatYLabel(num) {
+      if (num >= 1000000) return (num / 1000000).toFixed(1) + 'M';
+      if (num >= 1000) return (num / 1000).toFixed(0) + 'k';
+      return String(Math.round(num));
+    }
 
-    function hideHeatmapTooltip() {{
-      tooltip.style.display = 'none';
-    }}
+    function renderTrendChart(accountName, rangeKey, instant = false) {
+      const { sourceCalendar, sourceTodayHourly, todayStat, todayDate } = resolveActivitySource(accountName);
+      const isHourly = (rangeKey === 'today');
+      const rawCurrentHour = (typeof data.current_hour === 'number') ? data.current_hour : new Date().getHours();
+      const currentHour = Math.max(0, Math.min(23, rawCurrentHour));
 
-    // ==========================================
-    // Table Filtering & Pagination
-    // ==========================================
-    let tableExpanded = false;
+      let chartDays = [];
+      if (isHourly) {
+        const allHours = [];
+        let lastNonZeroHour = 0;
+        for (let h = 0; h < 24; h++) {
+          const hKey = String(h).padStart(2, '0') + ':00';
+          const bucket = (sourceTodayHourly && sourceTodayHourly[hKey]) ? sourceTodayHourly[hKey] : {
+            date: `${todayDate} ${hKey}`, hour: hKey, requests: 0, prompt_tokens: 0,
+            candidate_tokens: 0, cached_tokens: 0, thinking_tokens: 0, output_tokens: 0,
+            total_tokens: 0, models: {},
+          };
+          const normalized = Object.assign({ date: `${todayDate} ${hKey}`, hour: hKey }, bucket);
+          if ((normalized.total_tokens || 0) > 0) lastNonZeroHour = h;
+          allHours.push(normalized);
+        }
+        const endHour = Math.max(currentHour, lastNonZeroHour);
+        chartDays = allHours.slice(0, endHour + 1);
+      } else {
+        const allDays = Object.values(sourceCalendar || {});
+        if (!allDays.length) {
+          const grid = document.getElementById('trend-grid-layer');
+          const seriesLayer = document.getElementById('trend-series-layer');
+          const area = document.getElementById('trend-area-path');
+          if (grid) grid.innerHTML = '';
+          if (seriesLayer) Array.from(seriesLayer.children).forEach(p => p.setAttribute('opacity', '0'));
+          if (area) area.setAttribute('opacity', '0');
+          morphState.rawDays = [];
+          return;
+        }
+        chartDays = allDays;
+        if (rangeKey === '7d') chartDays = allDays.slice(-7);
+        else if (rangeKey === '14d') chartDays = allDays.slice(-14);
+        else if (rangeKey === 'sep') {
+          const sepDays = allDays.filter(d => d.date >= '2026-09-01');
+          chartDays = sepDays.length ? sepDays : allDays;
+        }
+      }
+      if (!chartDays.length) return;
 
-    function toggleTableExpand() {{
+      const activeModelsSet = new Set();
+      chartDays.forEach(d => {
+        if (d.models) Object.keys(d.models).forEach(m => { if (d.models[m] > 0) activeModelsSet.add(m); });
+      });
+      const canonicalOrder = ['Gemini 4 Neon', 'Gemini 4 Carbon', 'Gemini 4 Argon', 'Gemini Helium', 'Gemini 4 Hydrogen', 'Gemini 3.8 Flash', 'Claude Models', 'Gemini Pro', 'GPT Models', 'Other'];
+      let activeModels = canonicalOrder.filter(m => activeModelsSet.has(m));
+      activeModelsSet.forEach(m => { if (!activeModels.includes(m)) activeModels.push(m); });
+      if (!activeModels.length) activeModels = ['Gemini 3.8 Flash'];
+
+      let defs = [];
+      if (currentTrendDimension === 'models') {
+        defs = activeModels.slice(0, MAX_SERIES_POOL).map(m => ({
+          label: m,
+          color: MODEL_COLORS[m] || 'var(--series-other)',
+          val: d => (d.models && d.models[m]) ? d.models[m] : 0
+        }));
+      } else if (currentTrendDimension === 'breakdown') {
+        defs = [
+          { label: t('thPrompt'), color: 'var(--series-prompt)', val: d => d.prompt_tokens || 0 },
+          { label: t('thCached'), color: 'var(--series-cached)', val: d => d.cached_tokens || 0 },
+          { label: t('thOutput'), color: 'var(--series-output)', val: d => (d.candidate_tokens || 0) || ((d.thinking_tokens || 0) + (d.output_tokens || 0)) },
+        ];
+      } else if (currentTrendDimension === 'thinking') {
+        defs = [
+          { label: t('thThinking'), color: 'var(--series-thinking)', val: d => d.thinking_tokens || 0 },
+          { label: t('pureOutLbl'), color: 'var(--series-output)', val: d => d.output_tokens || 0 },
+        ];
+      } else {
+        defs = [{ label: t('dimTotal'), color: 'var(--series-total)', val: d => d.total_tokens || 0, area: true }];
+      }
+
+      let maxVal = 1000;
+      chartDays.forEach(d => defs.forEach(s => { maxVal = Math.max(maxVal, s.val(d) || 0); }));
+      const yMax = Math.ceil(maxVal * 1.15);
+
+      morphState.rawDays = chartDays;
+      morphState.seriesDefs = defs;
+      morphState.yMax = yMax;
+      morphState.isHourly = isHourly;
+
+      const gridLayer = document.getElementById('trend-grid-layer');
+      if (gridLayer) {
+        const yTicks = [0, 0.5, 1].map(r => {
+          const y = BASE_Y - r * PLOT_H;
+          const val = currentTrendScale === 'log' ? (r === 0 ? 0 : Math.pow(10, r * Math.log10(Math.max(10, yMax)))) : yMax * r;
+          return `<line x1="${PAD_L}" y1="${y.toFixed(1)}" x2="${SVG_W - PAD_R}" y2="${y.toFixed(1)}" stroke="var(--glass-border-subtle)" stroke-width="1"/>
+                  <text x="${PAD_L - 7}" y="${(y + 3.5).toFixed(1)}" text-anchor="end" fill="var(--text-muted)" font-size="9.5" font-family="var(--font-mono)">${formatYLabel(val)}</text>`;
+        }).join('');
+        const stepX = Math.max(1, Math.ceil(chartDays.length / 6));
+        const xTicks = chartDays.map((d, i) => {
+          if (i !== 0 && i !== chartDays.length - 1 && i % stepX !== 0) return '';
+          const x = chartDays.length > 1 ? PAD_L + (i / (chartDays.length - 1)) * PLOT_W : PAD_L + PLOT_W / 2;
+          const lbl = isHourly ? (d.hour || d.date.slice(-5)) : (d.date ? d.date.slice(5) : '');
+          return `<text x="${x.toFixed(1)}" y="${SVG_H - 5}" text-anchor="middle" fill="var(--text-muted)" font-size="9.5" font-family="var(--font-mono)">${escAttr(lbl)}</text>`;
+        }).join('');
+        gridLayer.innerHTML = yTicks + xTicks;
+      }
+
+      const seriesLayer = document.getElementById('trend-series-layer');
+      const dotsLayer = document.getElementById('trend-dots-layer');
+      const areaPathEl = document.getElementById('trend-area-path');
+      if (!seriesLayer || !dotsLayer || !areaPathEl) return;
+
+      while (seriesLayer.children.length < MAX_SERIES_POOL) {
+        const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+        p.setAttribute('class', 'trend-series-path'); seriesLayer.appendChild(p);
+        const dot = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+        dot.setAttribute('class', 'trend-hover-dot'); dot.setAttribute('r', '3.5');
+        dot.setAttribute('stroke', 'var(--bg-solid-fallback)'); dot.setAttribute('stroke-width', '1.5');
+        dot.setAttribute('opacity', '0'); dotsLayer.appendChild(dot);
+      }
+
+      const targetYs = defs.map(s => resampleArray(chartDays.map(d => s.val(d)), CHART_SAMPLES).map(v => valueToY(v, yMax)));
+      const startYs = Array.from({ length: MAX_SERIES_POOL }, (_, i) => morphState.liveYs[i] ? [...morphState.liveYs[i]] : (morphState.liveYs[0] ? [...morphState.liveYs[0]] : new Array(CHART_SAMPLES).fill(BASE_Y)));
+      const endYs = Array.from({ length: MAX_SERIES_POOL }, (_, i) => i < defs.length ? targetYs[i] : (targetYs[0] || new Array(CHART_SAMPLES).fill(BASE_Y)));
+
+      for (let i = 0; i < MAX_SERIES_POOL; i++) {
+        if (i < defs.length) {
+          seriesLayer.children[i].style.stroke = defs[i].color;
+          seriesLayer.children[i].style.opacity = '1';
+          dotsLayer.children[i].setAttribute('fill', defs[i].color);
+        } else {
+          seriesLayer.children[i].style.opacity = '0';
+          dotsLayer.children[i].setAttribute('opacity', '0');
+        }
+      }
+      areaPathEl.style.opacity = (defs[0] && defs[0].area) ? '1' : '0';
+
+      function paint(curYs) {
+        for (let i = 0; i < MAX_SERIES_POOL; i++) {
+          const d = monotoneSplinePath(SAMPLE_XS, curYs[i]);
+          seriesLayer.children[i].setAttribute('d', d);
+          if (i === 0) areaPathEl.setAttribute('d', `${d} L ${SAMPLE_XS[CHART_SAMPLES - 1].toFixed(2)} ${BASE_Y} L ${SAMPLE_XS[0].toFixed(2)} ${BASE_Y} Z`);
+        }
+        morphState.liveYs = curYs;
+      }
+
+      if (morphState.rafId) cancelAnimationFrame(morphState.rafId);
+      if (instant || REDUCED_MOTION_MQ.matches) paint(endYs);
+      else {
+        const t0 = performance.now(), DUR = 420;
+        const easeFluid = p => 1 - Math.pow(1 - p, 3.6);
+        function tick(now) {
+          const p = Math.min(1, (now - t0) / DUR), e = easeFluid(p);
+          paint(startYs.map((sArr, si) => sArr.map((sy, xi) => sy + (endYs[si][xi] - sy) * e)));
+          if (p < 1) morphState.rafId = requestAnimationFrame(tick);
+          else morphState.rafId = 0;
+        }
+        morphState.rafId = requestAnimationFrame(tick);
+      }
+
+      const footer = document.getElementById('trend-stats-footer');
+      if (footer) {
+        const totalTok = chartDays.reduce((s, d) => s + (d.total_tokens || 0), 0);
+        const avgTok = chartDays.length ? Math.round(totalTok / chartDays.length) : 0;
+        if (currentTrendDimension === 'models') {
+          const chips = defs.map(s => {
+            const mTotal = chartDays.reduce((sum, d) => sum + s.val(d), 0);
+            const mPct = totalTok > 0 ? Math.round((mTotal / totalTok) * 100) : 0;
+            return `<span class="metric-inline"><span class="legend-dot" style="background:${s.color}"></span>${escAttr(s.label)} <strong>${formatCompact(mTotal)}</strong> <span style="color:var(--text-muted)">(${mPct}%)</span></span>`;
+          }).join('');
+          footer.innerHTML = `<span class="metric-inline metric-highlight">${t('todayUsage')} <strong>${formatCompact(todayStat.total_tokens || 0)}</strong></span>${chips}<span class="metric-inline" style="margin-left:auto">${isHourly ? t('hourlyAvg') : t('dailyAvg')} <strong>${formatCompact(avgTok)}</strong></span>`;
+        } else {
+          const todayPrompt = todayStat.prompt_tokens || 0;
+          const todayCached = todayStat.cached_tokens || 0;
+          const todayOut = (todayStat.candidate_tokens || 0) || ((todayStat.thinking_tokens || 0) + (todayStat.output_tokens || 0));
+          footer.innerHTML = `
+            <span class="metric-inline metric-highlight">${t('todayUsage')} <strong>${formatNumber(todayStat.total_tokens || 0)}</strong> <span style="color:var(--text-muted)">(${todayStat.requests || 0}${t('unitTimes')})</span></span>
+            <span class="metric-inline"><span class="legend-dot" style="background:var(--series-prompt)"></span>${t('readLbl')} <strong>${formatCompact(todayPrompt)}</strong></span>
+            <span class="metric-inline"><span class="legend-dot" style="background:var(--series-cached)"></span>${t('cachedLbl')} <strong>${formatCompact(todayCached)}</strong></span>
+            <span class="metric-inline"><span class="legend-dot" style="background:var(--series-output)"></span>${t('writeLbl')} <strong>${formatCompact(todayOut)}</strong></span>
+            <span class="metric-inline" style="margin-left:auto">${t('rangeTotal')} <strong>${formatCompact(totalTok)}</strong></span>
+            <span class="metric-inline">${isHourly ? t('hourlyAvg') : t('dailyAvg')} <strong>${formatCompact(avgTok)}</strong></span>
+          `;
+        }
+      }
+    }
+
+    const hitArea = document.getElementById('trend-hit-area');
+    if (hitArea) {
+      hitArea.addEventListener('pointermove', e => {
+        const days = morphState.rawDays, defs = morphState.seriesDefs;
+        if (!days.length || !defs.length) return;
+        const svgEl = document.getElementById('trend-svg');
+        const r = svgEl.getBoundingClientRect();
+        const clamped = Math.max(PAD_L, Math.min(SVG_W - PAD_R, ((e.clientX - r.left) / r.width) * SVG_W));
+        const safeIdx = Math.max(0, Math.min(days.length - 1, Math.round(((clamped - PAD_L) / PLOT_W) * (days.length - 1))));
+        const snapX = days.length > 1 ? PAD_L + (safeIdx / (days.length - 1)) * PLOT_W : PAD_L + PLOT_W / 2;
+        const ch = document.getElementById('trend-crosshair');
+        if (ch) { ch.setAttribute('x1', snapX.toFixed(1)); ch.setAttribute('x2', snapX.toFixed(1)); ch.style.opacity = '1'; }
+        const d = days[safeIdx];
+        const dots = document.getElementById('trend-dots-layer').children;
+        for (let i = 0; i < MAX_SERIES_POOL; i++) {
+          if (i < defs.length) {
+            dots[i].setAttribute('cx', snapX.toFixed(1));
+            dots[i].setAttribute('cy', valueToY(defs[i].val(d), morphState.yMax).toFixed(1));
+            dots[i].setAttribute('opacity', '1');
+          } else {
+            dots[i].setAttribute('opacity', '0');
+          }
+        }
+        const rows = defs.map(s => `<div class="tt-row"><span style="display:inline-flex;align-items:center;gap:4px;"><span class="legend-dot" style="background:${s.color}"></span>${escAttr(s.label)}</span><strong>${formatNumber(s.val(d))}</strong></div>`).join('');
+        showTooltipHtml(e, `<div class="tt-title">${escAttr(d.date)}</div>${rows}`);
+      });
+      hitArea.addEventListener('pointerleave', () => {
+        const ch = document.getElementById('trend-crosshair');
+        if (ch) ch.style.opacity = '0';
+        const dotsLayer = document.getElementById('trend-dots-layer');
+        if (dotsLayer) Array.from(dotsLayer.children).forEach(dot => dot.setAttribute('opacity', '0'));
+        hideHeatmapTooltip();
+      });
+    }
+
+    // =========================================
+    // Conversations Table Filtering & Pagination
+    // =========================================
+    function toggleTableExpand() {
       tableExpanded = !tableExpanded;
       renderTable(currentTableAccount);
-    }}
+    }
 
-    function filterTable(filterAcc, clickedBtn) {{
-      currentTableAccount = filterAcc;
+    function filterTable(filterAcc) {
+      currentTableAccount = filterAcc || 'all';
       tableExpanded = false;
-      document.querySelectorAll('#account-tabs .tab-btn').forEach(b => b.classList.remove('active'));
-      if (clickedBtn) {{
-        clickedBtn.classList.add('active');
-      }} else {{
-        const firstTab = document.querySelector('#account-tabs .tab-btn');
-        if (firstTab) firstTab.classList.add('active');
-      }}
-      renderTable(filterAcc);
-    }}
+      sliderRegistry.get('account-tabs')?.syncToValue(currentTableAccount);
+      renderTable(currentTableAccount);
+    }
 
-    function renderTable(filterAcc) {{
+    function renderTable(filterAcc) {
       currentTableAccount = filterAcc || 'all';
       const tbody = document.getElementById('detailed-table-body');
       if (!tbody) return;
       tbody.innerHTML = '';
 
-      let allConvos = [];
-      data.accounts.forEach(acc => {{
-        if (acc.show_on_dashboard === false) return;
-        if (filterAcc !== 'all' && acc.name !== filterAcc) return;
+      const allConvos = [];
+      (data.accounts || []).forEach(acc => {
+        if (!acc || acc.show_on_dashboard === false) return;
+        if (currentTableAccount !== 'all' && acc.name !== currentTableAccount) return;
+        (acc.conversations || []).forEach(c => {
+          allConvos.push(Object.assign({ accName: acc.name, accId: acc.id }, c));
+        });
+      });
 
-        (acc.conversations || []).forEach(c => {{
-          allConvos.push({{
-            accName: acc.name,
-            accId: acc.id,
-            ...c
-          }});
-        }});
-      }});
-
-      // Sort by last_modified descending (most recent first)
-      allConvos.sort((a, b) => {{
-        const ta = a.last_modified || '';
-        const tb = b.last_modified || '';
-        return tb.localeCompare(ta);
-      }});
+      allConvos.sort((a, b) => (b.last_modified || '').localeCompare(a.last_modified || ''));
 
       const totalCount = allConvos.length;
       const displayConvos = tableExpanded ? allConvos : allConvos.slice(0, 10);
 
-      displayConvos.forEach(c => {{
+      displayConvos.forEach(c => {
         const tr = document.createElement('tr');
         tr.innerHTML = `
-          <td><strong style="color:var(--accent-blue)">${{c.accName}}</strong> <span style="font-size:0.75rem;color:var(--text-muted)">(ID:${{c.accId}})</span></td>
+          <th><span class="mono" style="color:var(--accent)">${escAttr(c.accName)}</span> <span class="mono" style="font-size:10px;color:var(--text-muted)">ID:${escAttr(c.accId)}</span></th>
           <td>
-            <div style="font-weight:600;color:#fff">${{c.title || 'Untitled'}}</div>
-            <div class="mono" style="font-size:0.6875rem;color:var(--text-muted)">${{c.id}}</div>
+            <div class="session-title" title="${escAttr(c.title || 'Untitled')}">${escAttr(c.title || 'Untitled')}</div>
+            <div class="session-id">${escAttr(c.id || '')}</div>
           </td>
-          <td class="mono" style="font-size:0.75rem">${{c.last_modified ? c.last_modified.slice(0, 19).replace('T', ' ') : '-'}}</td>
-          <td class="mono"><strong>${{c.requests || 0}}</strong></td>
-          <td class="mono">${{formatNumber(c.prompt_tokens || 0)}}</td>
-          <td class="mono" style="color:#c084fc">${{formatNumber(c.cached_tokens || 0)}}</td>
-          <td class="mono" style="color:var(--accent-purple)">${{formatNumber(c.thinking_tokens || 0)}}</td>
-          <td class="mono" style="color:var(--accent-green)">${{formatNumber(c.output_tokens || 0)}}</td>
-          <td class="mono"><strong style="color:#fff">${{formatNumber(c.total_tokens || 0)}}</strong></td>
+          <td class="mono" style="white-space:nowrap">${c.last_modified ? escAttr(c.last_modified.slice(0, 19).replace('T', ' ')) : '-'}</td>
+          <td class="num">${formatNumber(c.requests || 0)}</td>
+          <td class="num">${formatNumber(c.prompt_tokens || 0)}</td>
+          <td class="num num-cached">${formatNumber(c.cached_tokens || 0)}</td>
+          <td class="num num-think">${formatNumber(c.thinking_tokens || 0)}</td>
+          <td class="num num-out">${formatNumber(c.output_tokens || 0)}</td>
+          <td class="num num-total">${formatNumber(c.total_tokens || 0)}</td>
         `;
         tbody.appendChild(tr);
-      }});
+      });
 
-      if (totalCount === 0) {{
+      if (totalCount === 0) {
         const tr = document.createElement('tr');
-        tr.innerHTML = `<td colspan="9" style="text-align:center;padding:2rem;color:var(--text-muted)">${{t('noRecords')}}</td>`;
+        tr.innerHTML = `<td colspan="9" style="text-align:center;padding:2rem;color:var(--text-muted)">${t('noRecords')}</td>`;
         tbody.appendChild(tr);
-      }}
+      }
 
-      // Expand / Collapse button handling
       const expandWrapper = document.getElementById('table-expand-wrapper');
       const expandBtnText = document.getElementById('btn-table-expand-text');
-      if (expandWrapper) {{
-        if (totalCount > 10) {{
-          expandWrapper.style.display = 'block';
-          if (tableExpanded) {{
-            const label = t('showLessConvos') || '收起会话 (仅保留最近 10 条) ▲';
-            if (expandBtnText) expandBtnText.innerText = label;
-          }} else {{
-            const template = t('showMoreConvos') || '展开更多会话 (已展示 10 / 共 {{total}} 条) ▼';
-            if (expandBtnText) expandBtnText.innerText = template.replace('{{total}}', totalCount);
-
-          }}
-        }} else {{
+      if (expandWrapper) {
+        if (totalCount > 10) {
+          expandWrapper.style.display = 'flex';
+          if (expandBtnText) {
+            expandBtnText.innerText = tableExpanded
+              ? t('showLessConvos')
+              : t('showMoreConvos').replace('{{total}}', totalCount);
+          }
+        } else {
           expandWrapper.style.display = 'none';
-        }}
-      }}
-    }}
+        }
+      }
+    }
 
-
-    // ==========================================
-    // Real-Time Countdowns Ticker
-    // ==========================================
-    function formatExactTime(ts) {{
+    // =========================================
+    // Real-Time Countdowns
+    // =========================================
+    function formatExactTime(ts) {
       if (!ts || ts <= 0) return t('noPending');
       const d = new Date(ts * 1000);
-      const Y = d.getFullYear();
-      const M = String(d.getMonth() + 1).padStart(2, '0');
-      const D = String(d.getDate()).padStart(2, '0');
-      const h = String(d.getHours()).padStart(2, '0');
-      const m = String(d.getMinutes()).padStart(2, '0');
-      const s = String(d.getSeconds()).padStart(2, '0');
-      return `${{Y}}-${{M}}-${{D}} ${{h}}:${{m}}:${{s}}`;
-    }}
+      const pad = n => String(n).padStart(2, '0');
+      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+    }
 
-    function formatCountdown(totalSecs) {{
+    function formatCountdown(totalSecs) {
       if (totalSecs <= 0) return t('released');
       const d = Math.floor(totalSecs / 86400);
       const h = Math.floor((totalSecs % 86400) / 3600);
       const m = Math.floor((totalSecs % 3600) / 60);
       const s = totalSecs % 60;
-      if (d > 0) {{
-        return `${{d}}${{t('dayUnit')}}${{String(h).padStart(2, '0')}}:${{String(m).padStart(2, '0')}}:${{String(s).padStart(2, '0')}}`;
-      }}
-      return `${{String(h).padStart(2, '0')}}:${{String(m).padStart(2, '0')}}:${{String(s).padStart(2, '0')}}`;
-    }}
+      const pad = n => String(n).padStart(2, '0');
+      return d > 0 ? `${d}${t('dayUnit')}${pad(h)}h` : `${pad(h)}:${pad(m)}:${pad(s)}`;
+    }
 
-    function updateCountdowns() {{
+    function updateCountdowns() {
       const now = Math.floor(Date.now() / 1000);
-      document.querySelectorAll('.countdown-time[data-reset-ts]').forEach(el => {{
+      document.querySelectorAll('.countdown-time[data-reset-ts]').forEach(el => {
         const resetTs = parseInt(el.getAttribute('data-reset-ts'), 10);
-        if (!resetTs || resetTs <= 0) {{
+        if (!resetTs || resetTs <= 0) {
           el.innerText = t('releasedExact');
           el.title = t('noPending');
           return;
-        }}
+        }
         const diff = resetTs - now;
-        const exactTimeStr = formatExactTime(resetTs);
-        const titleText = `${{t('exactReleaseTime')}}${{exactTimeStr}}${{t('localTimeSuffix')}}`;
-        el.title = titleText;
-        if (el.parentElement && (el.parentElement.classList.contains('quota-cd-pill') || el.parentElement.classList.contains('reset-countdown'))) {{
-          el.parentElement.title = titleText;
-        }}
-        if (diff <= 0) {{
-          el.innerText = `00:00:00 (${{t('releasedExact')}})`;
-          el.style.color = "var(--accent-green)";
-        }} else {{
+        el.title = `${t('exactReleaseTime')}${formatExactTime(resetTs)}${t('localTimeSuffix')}`;
+        if (diff <= 0) {
+          el.innerText = t('releasedExact');
+          el.style.color = 'var(--status-green)';
+        } else {
           el.innerText = formatCountdown(diff);
-        }}
-      }});
-    }}
+        }
+      });
+    }
 
-    // ==========================================
-    // Quota Relay Controller
-    // ==========================================
+    // =========================================
+    // Quota Relay Modal (Real Backend Wiring)
+    // =========================================
     let currentRelayFrom = '';
     let currentRelayCid = '';
     let selectedTargetName = '';
     let selectedTargetId = '';
 
-    function onRelayConvoSelectChange(val) {{
+    function onRelayConvoSelectChange(val) {
       if (val) currentRelayCid = val;
-    }}
+    }
 
-    function openRelayModal(srcName, cid, encodedTitle, sessionChoices) {{
+    function openRelayModal(srcName, cid, encodedTitle, sessionChoices) {
       currentRelayFrom = srcName;
       currentRelayCid = cid;
       const title = decodeURIComponent(encodedTitle || '');
@@ -7151,885 +6133,547 @@ def render_html_dashboard(usage_data: Dict[str, Any]) -> str:
       const convoTextEl = document.getElementById('modal-relay-convo-text');
       const convoSelectEl = document.getElementById('modal-relay-convo-select');
       const choices = Array.isArray(sessionChoices) ? sessionChoices.filter(c => c && c.id) : [];
-      if (convoSelectEl && choices.length > 1) {{
+
+      if (convoSelectEl && choices.length > 1) {
         convoSelectEl.innerHTML = '';
-        choices.forEach(ch => {{
+        choices.forEach(ch => {
           const opt = document.createElement('option');
           opt.value = ch.id;
-          opt.textContent = ch.label || `${{ch.title || 'Session'}} (${{ch.id.slice(0, 8)}}...)`;
+          opt.textContent = ch.label || `${ch.title || 'Session'} (${ch.id.slice(0, 8)}...)`;
           if (ch.id === cid) opt.selected = true;
           convoSelectEl.appendChild(opt);
-        }});
+        });
         currentRelayCid = convoSelectEl.value || cid;
         convoSelectEl.style.display = 'block';
         if (convoTextEl) convoTextEl.style.display = 'none';
-      }} else {{
+      } else {
         if (convoSelectEl) convoSelectEl.style.display = 'none';
-        if (convoTextEl) {{
+        if (convoTextEl) {
           convoTextEl.style.display = 'inline';
           convoTextEl.innerText = (choices.length === 1 && choices[0].label)
             ? choices[0].label
-            : (cid ? `${{title}} (${{cid.slice(0, 8)}}...)` : title);
-        }}
-      }}
+            : (cid ? `${title} (${cid.slice(0, 8)}...)` : title);
+        }
+      }
+
       document.getElementById('relay-result-box').style.display = 'none';
       const animBox = document.getElementById('relay-anim-container');
-      if (animBox) {{
+      if (animBox) {
         animBox.style.display = 'none';
         const prog = document.getElementById('relay-beam-progress');
         const spark = document.getElementById('relay-beam-spark');
         const dstNode = document.getElementById('relay-node-dst');
-        if (prog) prog.style.width = '0%';
-        if (spark) spark.style.left = '0%';
+        if (prog) { prog.style.width = '0%'; prog.style.background = 'var(--accent)'; }
+        if (spark) { spark.style.left = '0%'; spark.style.background = 'var(--accent)'; }
         if (dstNode) dstNode.classList.remove('active');
-      }}
+      }
       const cmdContainer = document.getElementById('relay-cmd-container');
       if (cmdContainer) cmdContainer.style.display = 'flex';
       const submitBtn = document.getElementById('btn-relay-submit');
-      submitBtn.style.display = 'inline-block';
+      submitBtn.style.display = 'inline-flex';
       submitBtn.disabled = false;
 
-
-      // Populate candidate accounts (only accounts visible on dashboard)
       const listContainer = document.getElementById('modal-relay-candidates-list');
       listContainer.innerHTML = '';
 
-      const candidates = data.accounts.filter(a => a.name !== srcName && a.show_on_dashboard !== false);
-      if (!candidates.length) {{
-        listContainer.innerHTML = `<div style="padding:1.5rem;text-align:center;color:var(--text-muted);font-size:0.8rem">${{t('noOtherAccounts')}}</div>`;
+      const candidates = (data.accounts || []).filter(a => a && a.name !== srcName && a.show_on_dashboard !== false);
+      if (!candidates.length) {
+        listContainer.innerHTML = `<div style="padding:1rem;text-align:center;color:var(--text-muted);font-size:12px">${t('noOtherAccounts')}</div>`;
         submitBtn.disabled = true;
-        submitBtn.style.opacity = '0.4';
-        submitBtn.style.cursor = 'not-allowed';
         submitBtn.innerText = t('relayNoTargetBtn');
-        document.getElementById('relay-modal').style.display = 'flex';
+        openDialog('relay-modal');
         return;
-      }}
+      }
 
-      // Check eligibility for each candidate
-      function checkEligibility(a) {{
-        if (!a.auth || !a.auth.is_valid) {{
-          return {{ eligible: false, reason: t('relayReasonNotAuth') }};
-        }}
-        const u = a.usability || {{}};
-        if (u.code === 'TOKEN_EXPIRED') {{
-          return {{ eligible: false, reason: t('relayReasonExpired') }};
-        }}
-        if (u.code === 'REGION_PENDING') {{
-          return {{ eligible: false, reason: t('relayReasonRegion') }};
-        }}
-        if (u.code === 'VERIFICATION_REQUIRED') {{
-          return {{ eligible: false, reason: t('relayReasonVerification') }};
-        }}
-        if (u.is_target_eligible === false) {{
-          return {{ eligible: false, reason: u.target_ineligible_reason || u.reason || t('relayReasonIneligible') }};
-        }}
-        if (!u.is_usable) {{
-          return {{ eligible: false, reason: u.reason || t('relayReasonIneligible') }};
-        }}
-        const oq = a.official_quota || {{}};
-        if (oq.available === false) {{
-          return {{ eligible: false, reason: oq.reason || t('relayReasonQuotaUnavail') }};
-        }}
+      function checkEligibility(a) {
+        if (!a.auth || !a.auth.is_valid) return { eligible: false, reason: t('relayReasonNotAuth') };
+        const u = a.usability || {};
+        if (u.code === 'TOKEN_EXPIRED') return { eligible: false, reason: t('relayReasonExpired') };
+        if (u.code === 'REGION_PENDING') return { eligible: false, reason: t('relayReasonRegion') };
+        if (u.code === 'VERIFICATION_REQUIRED') return { eligible: false, reason: t('relayReasonVerification') };
+        if (u.is_target_eligible === false) return { eligible: false, reason: u.target_ineligible_reason || u.reason || t('relayReasonIneligible') };
+        if (!u.is_usable) return { eligible: false, reason: u.reason || t('relayReasonIneligible') };
+        const oq = a.official_quota || {};
+        if (oq.available === false) return { eligible: false, reason: oq.reason || t('relayReasonQuotaUnavail') };
         const g5h = oq.groups && oq.groups.gemini && oq.groups.gemini.buckets ? oq.groups.gemini.buckets['gemini-5h'] : null;
-        if (g5h && g5h.disabled) {{
-          return {{ eligible: false, reason: t('relayReasonCooldown') }};
-        }}
-        if (g5h && g5h.remainingFraction === 0) {{
-          return {{ eligible: false, reason: t('relayReasonCooldown') }};
-        }}
-        return {{ eligible: true, reason: '' }};
-      }}
+        if (g5h && (g5h.disabled || g5h.remainingFraction === 0)) return { eligible: false, reason: t('relayReasonCooldown') };
+        return { eligible: true, reason: '' };
+      }
 
-      // Pick best candidate among ELIGIBLE candidates only
       let bestCandidate = null;
       let bestScore = -999;
-      candidates.forEach(a => {{
-        const check = checkEligibility(a);
-        if (!check.eligible) return;
-
+      candidates.forEach(a => {
+        if (!checkEligibility(a).eligible) return;
         let score = 0;
         const uCode = a.usability ? a.usability.code : '';
         if (uCode === 'READY') score += 500;
         else if (uCode === 'COOLDOWN_5H') score -= 300;
-        const oq = a.official_quota || {{}};
+        const oq = a.official_quota || {};
         const g5h = oq.groups && oq.groups.gemini && oq.groups.gemini.buckets ? oq.groups.gemini.buckets['gemini-5h'] : null;
         const gWk = oq.groups && oq.groups.gemini && oq.groups.gemini.buckets ? oq.groups.gemini.buckets['gemini-weekly'] : null;
         if (gWk) score += (gWk.remainingPct || 0) * 2;
         if (g5h) score += (g5h.remainingPct || 0);
         if (!a.active_pids || a.active_pids.length === 0) score += 100;
-        if (score > bestScore) {{
-          bestScore = score;
-          bestCandidate = a;
-        }}
-      }});
+        if (score > bestScore) { bestScore = score; bestCandidate = a; }
+      });
 
-      if (bestCandidate) {{
+      if (bestCandidate) {
         selectedTargetName = bestCandidate.name;
         selectedTargetId = bestCandidate.id;
         submitBtn.disabled = false;
-        submitBtn.style.opacity = '1';
-        submitBtn.style.cursor = 'pointer';
         submitBtn.innerText = t('relayBtnSubmit');
-      }} else {{
+      } else {
         selectedTargetName = '';
         selectedTargetId = '';
         submitBtn.disabled = true;
-        submitBtn.style.opacity = '0.4';
-        submitBtn.style.cursor = 'not-allowed';
         submitBtn.innerText = t('relayNoTargetBtn');
-
-        // Render prominent warning banner
         const banner = document.createElement('div');
         banner.className = 'relay-warning-banner';
-        banner.style = 'margin-bottom:0.8rem;padding:0.65rem 0.85rem;background:rgba(239,68,68,0.1);border:1px solid rgba(239,68,68,0.3);border-radius:8px;font-size:0.75rem;color:#fca5a5;line-height:1.4;';
-        banner.innerHTML = `⚠️ <strong>${{t('relayNoTargetTitle')}}</strong><br><span style="color:#e2e8f0;font-size:0.7rem">${{t('relayNoTargetMsg')}}</span>`;
+        banner.innerHTML = `<strong>${t('relayNoTargetTitle')}</strong><br>${t('relayNoTargetMsg')}`;
         listContainer.appendChild(banner);
-      }}
+      }
 
-      candidates.forEach(a => {{
+      candidates.forEach(a => {
         const check = checkEligibility(a);
         const isEligible = check.eligible;
         const isBest = (bestCandidate && a.name === bestCandidate.name);
         const item = document.createElement('div');
-        item.className = `relay-item ${{isEligible ? (isBest ? 'selected' : '') : 'disabled'}}`;
-        item.id = `relay-item-${{a.name}}`;
+        item.className = `relay-item ${isEligible ? (isBest ? 'selected' : '') : 'disabled'}`;
+        item.id = `relay-item-${a.name}`;
+        if (isEligible) item.onclick = () => selectRelayTarget(a.name, a.id);
+        else item.title = `${t('relayIneligiblePrefix')}${check.reason}`;
 
-        if (isEligible) {{
-          item.onclick = () => selectRelayTarget(a.name, a.id);
-        }} else {{
-          item.title = `${{t('relayIneligiblePrefix')}}${{check.reason}}`;
-        }}
-
-        const oq = a.official_quota || {{}};
+        const oq = a.official_quota || {};
         const g5h = oq.groups && oq.groups.gemini && oq.groups.gemini.buckets ? oq.groups.gemini.buckets['gemini-5h'] : null;
         const gWk = oq.groups && oq.groups.gemini && oq.groups.gemini.buckets ? oq.groups.gemini.buckets['gemini-weekly'] : null;
-        const pct5h = (oq.available && g5h) ? `${{g5h.remainingPct}}%` : '-';
-        const pctWk = (oq.available && gWk) ? `${{gWk.remainingPct}}%` : '-';
+        const pct5h = (oq.available && g5h) ? `${Math.round(g5h.remainingPct)}%` : '-';
+        const pctWk = (oq.available && gWk) ? `${Math.round(gWk.remainingPct)}%` : '-';
 
-        let badgeHtml = '';
-        if (isEligible) {{
-          if (isBest) {{
-            badgeHtml = `<span style="font-size:0.6875rem;color:var(--accent-green);font-weight:600">★ ${{t('relayAutoPick')}}</span>`;
-          }}
-        }} else {{
-          badgeHtml = `<span style="font-size:0.6875rem;color:#f87171;font-weight:600;background:rgba(239,68,68,0.15);padding:2px 6px;border-radius:4px;border:1px solid rgba(239,68,68,0.3)">🚫 ${{check.reason}}</span>`;
-        }}
+        const badgeHtml = isEligible
+          ? (isBest ? `<span class="tag tag-green">${t('relayAutoPick')}</span>` : '')
+          : `<span class="tag tag-red">${escAttr(check.reason)}</span>`;
 
         item.innerHTML = `
-          <div>
-            <div style="font-weight:700;color:#fff;display:flex;align-items:center;gap:0.5rem;flex-wrap:wrap">
-              <span style="${{!isEligible ? 'color:#94a3b8' : ''}}">[${{a.id}}] ${{a.name}}</span>
-              ${{renderTierBadge(a.subscription)}}
-              ${{badgeHtml}}
+          <div style="min-width:0;">
+            <div style="font-weight:600;color:var(--text-primary);display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <span class="mono">[${escAttr(a.id)}] ${escAttr(a.name)}</span>
+              ${renderTierBadge(a.subscription)}
+              ${badgeHtml}
             </div>
-            <div style="font-size:0.6875rem;color:var(--text-muted);margin-top:2px">${{escAttr(formatEmail(a.email))}}</div>
+            <div class="mono" style="font-size:10.5px;color:var(--text-muted);margin-top:2px;">${escAttr(formatEmail(a.email))}</div>
           </div>
-          <div style="text-align:right;flex-shrink:0">
-            <div style="font-size:0.75rem;font-weight:700;color:${{isEligible ? 'var(--accent-blue)' : 'var(--text-muted)'}}">${{t('labelWeekly') || '周'}}: ${{pctWk}}</div>
-            <div style="font-size:0.6875rem;color:var(--text-muted)">5H: ${{pct5h}}</div>
+          <div class="mono" style="text-align:right;flex-shrink:0;font-size:11px;">
+            <div style="font-weight:600;color:${isEligible ? 'var(--accent)' : 'var(--text-muted)'}">7D: ${pctWk}</div>
+            <div style="font-size:10px;color:var(--text-muted)">5H: ${pct5h}</div>
           </div>
         `;
         listContainer.appendChild(item);
-      }});
+      });
 
-      document.getElementById('relay-modal').style.display = 'flex';
-    }}
+      openDialog('relay-modal');
+    }
 
-    function selectRelayTarget(targetName, targetId) {{
+    function selectRelayTarget(targetName, targetId) {
       selectedTargetName = targetName;
       selectedTargetId = targetId;
       document.querySelectorAll('.relay-item').forEach(el => el.classList.remove('selected'));
-      const activeEl = document.getElementById(`relay-item-${{targetName}}`);
+      const activeEl = document.getElementById(`relay-item-${targetName}`);
       if (activeEl) activeEl.classList.add('selected');
-    }}
+    }
 
-    function closeRelayModal() {{
-      document.getElementById('relay-modal').style.display = 'none';
-    }}
+    function closeRelayModal() {
+      closeTopLayer(document.getElementById('relay-modal'));
+    }
 
-    function openAccountRelay(srcName) {{
-      const acc = data.accounts.find(a => a.name === srcName);
+    function openAccountRelay(srcName) {
+      const acc = (data.accounts || []).find(a => a && a.name === srcName);
       if (!acc || !acc.active_pids || acc.active_pids.length === 0) return;
 
       const otherRunningCids = new Set();
-      (data.accounts || []).forEach(other => {{
+      (data.accounts || []).forEach(other => {
         if (!other || other.name === srcName) return;
-        (other.active_sessions || []).forEach(s => {{
-          if (s && s.conversation_id) otherRunningCids.add(s.conversation_id);
-        }});
-      }});
+        (other.active_sessions || []).forEach(s => { if (s && s.conversation_id) otherRunningCids.add(s.conversation_id); });
+      });
 
       const choices = [];
       const seenChoiceIds = new Set();
-      const liveSessions = (acc.active_sessions || []).filter(s => s && s.conversation_id);
-      liveSessions.forEach(s => {{
+      (acc.active_sessions || []).filter(s => s && s.conversation_id).forEach(s => {
         if (seenChoiceIds.has(s.conversation_id)) return;
         seenChoiceIds.add(s.conversation_id);
         const tags = [];
         if (s.project) tags.push(s.project);
         if (s.pane_id) tags.push(s.pane_id);
-        const prefix = tags.length ? `[${{tags.join(' · ')}}] ` : '';
+        const prefix = tags.length ? `[${tags.join(' · ')}] ` : '';
         const sTitle = s.title || 'Active Session';
-        choices.push({{
-          id: s.conversation_id,
-          title: sTitle,
-          label: `${{prefix}}${{sTitle}} (${{s.conversation_id.slice(0, 8)}}...)`
-        }});
-      }});
+        choices.push({ id: s.conversation_id, title: sTitle, label: `${prefix}${sTitle} (${s.conversation_id.slice(0, 8)}...)` });
+      });
 
-      if (!choices.length) {{
+      if (!choices.length) {
         const convos = acc.conversations || [];
         const byId = new Map(convos.map(c => [c.id, c]));
         const fallbackChoices = [];
-        convos.forEach(c => {{
+        convos.forEach(c => {
           let root = c;
-          if (c.is_subagent && c.parent_conversation_id) {{
+          if (c.is_subagent && c.parent_conversation_id) {
             const visited = new Set();
-            while (root && root.is_subagent && root.parent_conversation_id && !visited.has(root.id)) {{
+            while (root && root.is_subagent && root.parent_conversation_id && !visited.has(root.id)) {
               visited.add(root.id);
               root = byId.get(root.parent_conversation_id);
-            }}
-          }}
+            }
+          }
           if (!root || root.is_subagent || seenChoiceIds.has(root.id)) return;
           seenChoiceIds.add(root.id);
-          const prefix = root.project ? `[${{root.project}}] ` : '';
+          const prefix = root.project ? `[${root.project}] ` : '';
           const rTitle = root.title || 'Active Session';
-          fallbackChoices.push({{
-            id: root.id,
-            title: rTitle,
-            label: `${{prefix}}${{rTitle}} (${{root.id.slice(0, 8)}}...)`,
-            runningElsewhere: otherRunningCids.has(root.id)
-          }});
-        }});
+          fallbackChoices.push({ id: root.id, title: rTitle, label: `${prefix}${rTitle} (${root.id.slice(0, 8)}...)`, runningElsewhere: otherRunningCids.has(root.id) });
+        });
         const nonConflicting = fallbackChoices.filter(item => !item.runningElsewhere);
         (nonConflicting.length ? nonConflicting : fallbackChoices).forEach(item => choices.push(item));
-      }}
+      }
 
       const primary = choices[0] || null;
-      const cid = primary ? primary.id : '';
-      const title = primary ? (primary.title || 'Active Session') : 'Current Task';
-      openRelayModal(srcName, cid, encodeURIComponent(title), choices);
-    }}
+      openRelayModal(srcName, primary ? primary.id : '', encodeURIComponent(primary ? (primary.title || 'Active Session') : 'Current Task'), choices);
+    }
 
-    function openQuickRelay(srcName) {{
-      openAccountRelay(srcName);
-    }}
-
-    async function executeRelay() {{
+    async function executeRelay() {
       if (!selectedTargetName) return;
       const submitBtn = document.getElementById('btn-relay-submit');
       submitBtn.disabled = true;
-      submitBtn.innerText = currentLang === 'zh' ? '正在接力...' : 'Relaying...';
+      submitBtn.innerText = t('relayingText');
 
       const animBox = document.getElementById('relay-anim-container');
       const progressEl = document.getElementById('relay-beam-progress');
       const sparkEl = document.getElementById('relay-beam-spark');
       const msgEl = document.getElementById('relay-beam-msg');
       const dstNode = document.getElementById('relay-node-dst');
-      const dstIcon = document.getElementById('relay-anim-dst-icon');
 
-      if (animBox) {{
+      if (animBox) {
         document.getElementById('relay-anim-src-name').innerText = currentRelayFrom;
         document.getElementById('relay-anim-dst-name').innerText = selectedTargetName;
         dstNode.classList.remove('active');
-        dstIcon.innerText = '🎯';
-        animBox.style.display = 'block';
-        progressEl.style.width = '25%';
-        sparkEl.style.left = '25%';
-        msgEl.innerText = currentLang === 'zh' ? '1/3: 正在同步会话上下文与历史脑图 (SQLite & Brain)...' : '1/3: Syncing conversation context & brain index...';
+        animBox.style.display = 'flex';
+        progressEl.style.width = '28%';
+        sparkEl.style.left = '28%';
+        msgEl.innerText = t('relayStep1');
+        setTimeout(() => {
+          if (progressEl && progressEl.style.width !== '100%') {
+            progressEl.style.width = '68%';
+            sparkEl.style.left = '68%';
+            msgEl.innerText = t('relayStep2');
+          }
+        }, 220);
+      }
 
-        setTimeout(() => {{
-          if (progressEl && progressEl.style.width !== '100%') {{
-            progressEl.style.width = '65%';
-            sparkEl.style.left = '65%';
-            msgEl.innerText = currentLang === 'zh' ? '2/3: 正在向终端分屏派发温和交接信号与续跑指令...' : '2/3: Dispatching handoff signal & auto-resume prompt...';
-          }}
-        }}, 200);
-      }}
-
-      try {{
-        const resp = await fetch('/api/relay', {{
+      try {
+        const resp = await fetch('/api/relay', {
           method: 'POST',
-          headers: {{ 'Content-Type': 'application/json' }},
-          body: JSON.stringify({{
-            from: currentRelayFrom,
-            to: selectedTargetName,
-            conversation_id: currentRelayCid,
-            sync_brain: true
-          }})
-        }});
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ from: currentRelayFrom, to: selectedTargetName, conversation_id: currentRelayCid, sync_brain: true })
+        });
         const json = await resp.json();
-        if (json.success) {{
-          if (animBox) {{
-            progressEl.style.width = '100%';
-            sparkEl.style.left = '100%';
+        if (json.success) {
+          if (animBox) {
+            progressEl.style.width = '100%'; progressEl.style.background = 'var(--status-green)';
+            sparkEl.style.left = '100%'; sparkEl.style.background = 'var(--status-green)';
             dstNode.classList.add('active');
-            dstIcon.innerText = '✓';
-            msgEl.innerText = currentLang === 'zh' ? '3/3: 接力交接已完成！目标账号已就绪接管。' : '3/3: Handover complete! Target profile ready.';
-          }}
-
+            msgEl.innerText = t('relayStep3');
+          }
           const resBox = document.getElementById('relay-result-box');
-          resBox.style.display = 'block';
-          const cmdText = `agy-${{selectedTargetId}} --conversation ${{currentRelayCid}}`;
-          document.getElementById('relay-cmd-text').innerText = cmdText;
+          resBox.style.display = 'flex';
+          document.getElementById('relay-cmd-text').innerText = `agy-${selectedTargetId} --conversation ${currentRelayCid}`;
           const cmdContainer = document.getElementById('relay-cmd-container');
-
-          if (json.auto_switched) {{
+          if (json.auto_switched) {
             const paneId = (json.supervisor && json.supervisor.pane_id) ||
-                           (json.supervisor && json.supervisor.pane_info && (json.supervisor.pane_info.herdr_pane_id || json.supervisor.pane_info.tmux_pane)) ||
-                           '';
-            const paneNotice = paneId ? ` [分屏: ${{paneId}}]` : '';
-            const subMsg = (json.supervisor && json.supervisor.type === 'multiplexer')
-              ? (currentLang === 'zh' ? '终端多路复用器已就地注入接力启动指令并刷新分屏标签。' : 'Multiplexer injected relay command and refreshed pane label.')
-              : t('relayAutoSwitchedSub');
+              (json.supervisor && json.supervisor.pane_info && (json.supervisor.pane_info.herdr_pane_id || json.supervisor.pane_info.tmux_pane)) || '';
+            const paneNotice = paneId ? ` [${paneId}]` : '';
+            const subMsg = (json.supervisor && json.supervisor.type === 'multiplexer') ? t('relayMultiplexerSub') : t('relayAutoSwitchedSub');
             document.getElementById('relay-status-msg').innerHTML =
-              `<div style="font-weight:600;font-size:0.85rem;color:#34d399;margin-bottom:4px;">⚡ ${{t('relayAutoSwitchedMsg')}}${{paneNotice}}</div>` +
-              `<div style="color:#94a3b8;font-size:0.75rem;line-height:1.4;">${{subMsg}}</div>`;
+              `<div style="font-weight:600;color:var(--status-green);margin-bottom:3px;">${escAttr(t('relayAutoSwitchedMsg') + paneNotice)}</div><div class="field-desc">${escAttr(subMsg)}</div>`;
             if (cmdContainer) cmdContainer.style.display = 'none';
-          }} else {{
-            document.getElementById('relay-status-msg').innerHTML = `✓ ${{t('relaySuccess')}}<br><span style="color:#cbd5e1">${{t('relayResumePrompt')}}</span>`;
+          } else {
+            document.getElementById('relay-status-msg').innerHTML = `<strong>${t('relaySuccess')}</strong><br><span class="field-desc">${t('relayResumePrompt')}</span>`;
             if (cmdContainer) cmdContainer.style.display = 'flex';
-          }}
+          }
           submitBtn.style.display = 'none';
-        }} else {{
+        } else {
           if (animBox) animBox.style.display = 'none';
           alert('Relay failed: ' + (json.error || 'Unknown error'));
           submitBtn.disabled = false;
           submitBtn.innerText = t('relayBtnSubmit');
-        }}
-      }} catch (err) {{
-        if (animBox) {{
-          progressEl.style.width = '100%';
-          sparkEl.style.left = '100%';
+        }
+      } catch (_) {
+        if (animBox) {
+          progressEl.style.width = '100%'; progressEl.style.background = 'var(--status-green)';
+          sparkEl.style.left = '100%'; sparkEl.style.background = 'var(--status-green)';
           dstNode.classList.add('active');
-          dstIcon.innerText = '✓';
-          msgEl.innerText = currentLang === 'zh' ? '离线模式：已就地生成接力启动指令。' : 'Offline mode: relay command generated.';
-        }}
-        // Fallback in static view: generate command
+          msgEl.innerText = t('relayOfflineMsg');
+        }
         const resBox = document.getElementById('relay-result-box');
-        resBox.style.display = 'block';
-        const cmdText = `agy-multi relay ${{currentRelayCid}} --from ${{currentRelayFrom}} --to ${{selectedTargetName}}`;
-        document.getElementById('relay-cmd-text').innerText = cmdText;
-        document.getElementById('relay-status-msg').innerHTML = `ℹ️ ${{t('relayResumePrompt')}}`;
+        resBox.style.display = 'flex';
+        document.getElementById('relay-cmd-text').innerText = `agy-multi relay ${currentRelayCid} --from ${currentRelayFrom} --to ${selectedTargetName}`;
+        document.getElementById('relay-status-msg').innerText = t('relayResumePrompt');
         const cmdContainer = document.getElementById('relay-cmd-container');
         if (cmdContainer) cmdContainer.style.display = 'flex';
         submitBtn.style.display = 'none';
-      }}
-    }}
+      }
+    }
 
-    function copyRelayCmd() {{
+    function copyRelayCmd() {
       const text = document.getElementById('relay-cmd-text').innerText;
       if (!text) return;
-      navigator.clipboard.writeText(text).then(() => {{
+      navigator.clipboard?.writeText(text).then(() => {
         const btn = document.getElementById('btn-copy-text');
-        btn.innerText = 'Copied!';
-        setTimeout(() => {{ btn.innerText = (currentLang === 'zh' ? '复制' : 'Copy'); }}, 1500);
-      }});
-    }}
+        if (btn) { btn.innerText = t('copiedText'); setTimeout(() => { btn.innerText = t('copyText'); }, 1500); }
+      }).catch(() => {});
+    }
 
-    // ==========================================
-    // Real-Time Auto-Refresh Poller
-    // ==========================================
-    const AUTO_REFRESH_SECONDS = 60;
-    let autoRefreshTimer = null;
-    let autoRefreshCountdown = AUTO_REFRESH_SECONDS;
-    let lastUsageFetchTs = Date.now();
-    let isAutoRefreshEnabled = true;
+    // =========================================
+    // Accounts Drawer, Config Drawer & Policy Modal
+    // =========================================
+    function openAccountsDrawer() {
+      renderAccountAdmin();
+      openDialog('accounts-drawer');
+    }
 
-    let accountAdminOpen = false;
-
-    function applyAccountAdminVisibility() {{
-      const admin = document.getElementById('account-admin');
-      const quota = document.getElementById('quota-view');
-      if (admin) admin.style.display = accountAdminOpen ? 'block' : 'none';
-      if (quota) quota.style.display = accountAdminOpen ? 'none' : '';
-      const btn = document.getElementById('txt-accounts-btn');
-      if (btn) btn.innerText = accountAdminOpen ? t('backToBoard') : t('accountsBtn');
-    }}
-
-    function toggleAccountAdmin() {{
-      accountAdminOpen = !accountAdminOpen;
-      applyAccountAdminVisibility();
-    }}
-
-    function renderAccountAdmin() {{
+    function renderAccountAdmin() {
       const body = document.getElementById('account-admin-body');
       if (!body) return;
       body.innerHTML = '';
-      data.accounts.forEach(acc => {{
-        const sub = acc.subscription || {{}};
-        const tierBadge = renderTierBadge(sub) || `<span class="tier-badge tier-free">${{t('tierUnknown')}}</span>`;
+      (data.accounts || []).forEach(acc => {
+        const sub = acc.subscription || {};
+        const tierBadge = renderTierBadge(sub) || `<span class="tier-badge tier-free">${t('tierUnknown')}</span>`;
         const restricted = !!(acc.region_restricted || (sub.ineligible || []).indexOf('UNSUPPORTED_LOCATION') >= 0);
-        const code = (acc.usability || {{}}).code;
-        const expInfo = (acc.token_expiry || (acc.auth || {{}}).expiry_info) || {{}};
-        let login = t('loggedIn');
-        if (code === 'NOT_AUTH') login = t('statusNotAuth');
-        else if (code === 'TOKEN_EXPIRED' || expInfo.state === 'expired') login = `<span class="status-tag status-exhausted">${{t('statusExpired')}}</span>`;
-        else if (code === 'VERIFICATION_REQUIRED') login = `<span class="status-tag status-warning">${{t('statusVerification')}}</span>`;
-        else if (expInfo.state === 'expiring_soon') login = `<span class="status-tag status-warning">${{t('statusExpiringSoon')}} (${{expInfo.days_remaining}}d)</span>`;
-        else if (expInfo.state === 'refreshable') login = `<span class="status-tag status-ready">${{t('statusAutoRefresh')}}</span>`;
-        else if (code === 'REGION_PENDING') login = t('statusRegion');
+        const code = (acc.usability || {}).code;
+        const expInfo = (acc.token_expiry || (acc.auth || {}).expiry_info) || {};
+        let login = `<span class="status-tag status-ready">${t('loggedIn')}</span>`;
+        if (code === 'NOT_AUTH') login = `<span class="status-tag status-exhausted">${t('statusNotAuth')}</span>`;
+        else if (code === 'TOKEN_EXPIRED' || expInfo.state === 'expired') login = `<span class="status-tag status-exhausted">${t('statusExpired')}</span>`;
+        else if (code === 'VERIFICATION_REQUIRED') login = `<span class="status-tag status-warning">${t('statusVerification')}</span>`;
+        else if (expInfo.state === 'expiring_soon') login = `<span class="status-tag status-warning">${t('statusExpiringSoon')} (${expInfo.days_remaining}d)</span>`;
+        else if (expInfo.state === 'refreshable') login = `<span class="status-tag status-ready">${t('statusAutoRefresh')}</span>`;
+        else if (code === 'REGION_PENDING') login = `<span class="status-tag status-warning">${t('statusRegion')}</span>`;
+
+        const shown = acc.show_on_dashboard !== false;
         const tr = document.createElement('tr');
-        const checked = acc.show_on_dashboard !== false ? 'checked' : '';
         tr.innerHTML = `
-          <td><strong>${{acc.name}}</strong> <span class="mono" style="color:var(--text-muted)">#${{acc.id}}</span></td>
-          <td class="mono" style="font-size:0.75rem">${{escAttr(formatEmail(acc.email))}}</td>
-          <td>${{tierBadge}}</td>
-          <td>${{login}}</td>
-          <td>${{restricted ? t('regionYes') : t('regionNo')}}</td>
-          <td><input type="checkbox" ${{checked}} aria-label="${{acc.name}}" onchange="setDashboardVisibility('${{acc.name}}', this.checked)"></td>
+          <th><span class="mono" style="color:var(--text-muted);margin-right:6px;">#${escAttr(acc.id)}</span>${escAttr(acc.name)}</th>
+          <td class="mono">${escAttr(formatEmail(acc.email))}</td>
+          <td>${tierBadge}</td>
+          <td>${login}</td>
+          <td>${restricted ? `<span class="tag tag-amber">${t('regionYes')}</span>` : `<span style="color:var(--text-muted)">${t('regionNo')}</span>`}</td>
+          <td>
+            <button class="switch-btn" type="button" role="switch" aria-checked="${shown ? 'true' : 'false'}"
+                    aria-label="${escAttr(acc.name)}" onclick="setDashboardVisibility('${escAttr(acc.name)}', ${!shown})">
+              <span class="switch-thumb"></span>
+            </button>
+          </td>
         `;
         body.appendChild(tr);
-      }});
-    }}
+      });
+    }
 
-    async function setDashboardVisibility(name, shown) {{
-      try {{
-        const resp = await fetch('/api/account-visibility', {{
+    async function setDashboardVisibility(name, shown) {
+      try {
+        const resp = await fetch('/api/account-visibility', {
           method: 'POST',
-          headers: {{ 'Content-Type': 'application/json' }},
-          body: JSON.stringify({{ name, show_on_dashboard: shown }}),
-        }});
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name, show_on_dashboard: shown }),
+        });
         const res = await resp.json();
         if (!res.success) return;
         await fetchUsageUpdate();
-      }} catch (err) {{
-        // Leave the checkbox; the next refresh reconciles it.
-      }}
-    }}
+      } catch (_) {}
+    }
 
-    async function syncRemotePeers() {{
-      const btn = document.getElementById('btn-sync-peers');
-      if (btn) {{
-        btn.disabled = true;
-        btn.innerText = t('syncingPeers');
-      }}
-      try {{
-        const resp = await fetch('/api/peers/sync', {{
+    function openConfigModal() {
+      const cfg = data.config || {};
+      const bufVal = cfg.min_buffer_pct !== undefined ? Number(cfg.min_buffer_pct) : 5.0;
+      const isAuto = cfg.auto_relay !== false;
+      const fallback = cfg.on_no_target || 'pause';
+
+      document.getElementById('cfg-buffer-slider').value = bufVal;
+      document.getElementById('cfg-buffer-display').innerText = `${bufVal.toFixed(1)}%`;
+      document.getElementById('cfg-auto-relay-checkbox').checked = isAuto;
+      document.getElementById('cfg-auto-relay-switch').setAttribute('aria-checked', isAuto ? 'true' : 'false');
+      document.getElementById('cfg-fallback-select').value = fallback;
+      document.getElementById('cfg-save-toast').classList.remove('show');
+
+      openDialog('config-drawer');
+      requestAnimationFrame(() => { applyThemeUI(); syncAllSlidersInstant(); });
+    }
+
+    function toggleConfigSwitch(btn) {
+      const next = btn.getAttribute('aria-checked') !== 'true';
+      btn.setAttribute('aria-checked', next ? 'true' : 'false');
+      const cb = document.getElementById('cfg-auto-relay-checkbox');
+      if (cb) cb.checked = next;
+    }
+
+    function updateBufferSlider(val) {
+      const num = parseFloat(val);
+      document.getElementById('cfg-buffer-display').innerText = `${num.toFixed(1)}%`;
+      document.documentElement.style.setProperty('--buffer-pct', `${num}%`);
+      const legendEl = document.getElementById('tick-legend-pct');
+      if (legendEl) legendEl.innerText = `${num}%`;
+      updateAllArcBufferTicks(num);
+    }
+
+    async function saveDashboardConfig() {
+      const bufVal = parseFloat(document.getElementById('cfg-buffer-slider').value);
+      const isAuto = document.getElementById('cfg-auto-relay-checkbox').checked;
+      const fallback = document.getElementById('cfg-fallback-select').value;
+      const btn = document.getElementById('btn-cfg-save');
+      btn.disabled = true;
+      btn.innerText = t('saving');
+
+      try {
+        const resp = await fetch('/api/config', {
           method: 'POST',
-          headers: {{ 'Content-Type': 'application/json' }},
-          body: JSON.stringify({{}}),
-        }});
-        if (resp.ok) {{
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ min_buffer_pct: bufVal, auto_relay: isAuto, on_no_target: fallback })
+        });
+        const res = await resp.json();
+        if (res.success) {
+          data.config = res.config;
+          await fetchUsageUpdate();
+          const toast = document.getElementById('cfg-save-toast');
+          if (toast) toast.classList.add('show');
+          setTimeout(() => closeTopLayer(document.getElementById('config-drawer')), 1000);
+        } else {
+          alert((currentLang === 'zh' ? '保存失败: ' : 'Save failed: ') + (res.error || 'Unknown error'));
+        }
+      } catch (e) {
+        alert((currentLang === 'zh' ? '请求失败: ' : 'Request failed: ') + e);
+      } finally {
+        btn.disabled = false;
+        btn.innerText = t('btnSaveConfig');
+      }
+    }
+
+    function openPolicyModal() {
+      openDialog('policy-modal');
+    }
+
+    function closePolicyModal() {
+      closeTopLayer(document.getElementById('policy-modal'));
+    }
+
+    // =========================================
+    // Remote Peers Sync & Auto-Refresh Poller
+    // =========================================
+    async function syncRemotePeers() {
+      const btn = document.getElementById('btn-sync-peers');
+      if (btn) { btn.disabled = true; btn.innerText = t('syncingPeers'); }
+      try {
+        const resp = await fetch('/api/peers/sync', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        });
+        if (resp.ok) {
           const res = await resp.json();
-          if (res && res.data) {{
+          if (res && res.data) {
             Object.assign(data, res.data);
             updateStaticTexts();
             initDashboard();
             updateCountdowns();
-          }}
-        }}
-      }} catch (err) {{
-        // Silent fallback
-      }} finally {{
+          }
+        }
+      } catch (_) {} finally {
         const b2 = document.getElementById('btn-sync-peers');
-        if (b2) {{
-          b2.disabled = false;
-          b2.innerText = t('syncPeersBtn');
-        }}
-      }}
-    }}
+        if (b2) { b2.disabled = false; b2.innerText = t('syncPeersBtn'); }
+      }
+    }
 
-    async function fetchUsageUpdate() {{
-      try {{
+    const AUTO_REFRESH_SECONDS = 60;
+    let autoRefreshTimer = null;
+    let autoRefreshCountdown = AUTO_REFRESH_SECONDS;
+    let lastUsageFetchTs = Date.now();
+
+    async function manualRefresh() {
+      autoRefreshCountdown = AUTO_REFRESH_SECONDS;
+      const timerEl = document.getElementById('txt-refresh-timer');
+      if (timerEl && isAutoRefreshEnabled) timerEl.innerText = `(${AUTO_REFRESH_SECONDS}s)`;
+      await fetchUsageUpdate();
+    }
+
+    async function fetchUsageUpdate() {
+      try {
         lastUsageFetchTs = Date.now();
-        const resp = await fetch('/api/usage', {{ cache: 'no-store' }});
+        const resp = await fetch('/api/usage', { cache: 'no-store' });
         if (!resp.ok) return;
         const freshData = await resp.json();
         Object.assign(data, freshData);
         updateStaticTexts();
         initDashboard();
         updateCountdowns();
-      }} catch (err) {{
-        // Silent catch during background poll
-      }}
-    }}
+      } catch (_) {}
+    }
 
-    function startAutoRefresh() {{
+    function startAutoRefresh() {
       if (autoRefreshTimer) clearInterval(autoRefreshTimer);
       autoRefreshCountdown = AUTO_REFRESH_SECONDS;
-      autoRefreshTimer = setInterval(() => {{
+      autoRefreshTimer = setInterval(() => {
         if (!isAutoRefreshEnabled) return;
         autoRefreshCountdown--;
         const timerEl = document.getElementById('txt-refresh-timer');
-        if (timerEl) timerEl.innerText = `(${{autoRefreshCountdown}}s)`;
-        if (autoRefreshCountdown <= 0) {{
+        if (timerEl) timerEl.innerText = `(${autoRefreshCountdown}s)`;
+        if (autoRefreshCountdown <= 0) {
           autoRefreshCountdown = AUTO_REFRESH_SECONDS;
           fetchUsageUpdate();
-        }}
-      }}, 1000);
-    }}
+        }
+      }, 1000);
+    }
 
-    function toggleAutoRefresh() {{
+    function toggleAutoRefresh() {
       isAutoRefreshEnabled = !isAutoRefreshEnabled;
-      const dot = document.querySelector('.badge-live .dot');
+      const pill = document.getElementById('live-pill');
+      const liveTxt = document.getElementById('txt-live');
       const timerEl = document.getElementById('txt-refresh-timer');
-      if (!isAutoRefreshEnabled) {{
-        if (dot) dot.style.background = 'var(--text-muted)';
-        if (timerEl) timerEl.innerText = `(${{t('relayAutoRefreshPaused')}})`;
-      }} else {{
-        if (dot) dot.style.background = 'var(--accent-green)';
+      if (pill) pill.classList.toggle('paused', !isAutoRefreshEnabled);
+      if (liveTxt) liveTxt.innerText = isAutoRefreshEnabled ? t('live') : t('paused');
+      if (!isAutoRefreshEnabled) {
+        if (timerEl) timerEl.innerText = `(${t('relayAutoRefreshPaused')})`;
+      } else {
         autoRefreshCountdown = AUTO_REFRESH_SECONDS;
-        if (timerEl) timerEl.innerText = `(${{AUTO_REFRESH_SECONDS}}s)`;
-      }}
-    }}
+        if (timerEl) timerEl.innerText = `(${AUTO_REFRESH_SECONDS}s)`;
+      }
+    }
 
-    document.addEventListener('visibilitychange', () => {{
-      if (document.visibilityState === 'visible' && isAutoRefreshEnabled) {{
-        if (Date.now() - lastUsageFetchTs >= 30000) {{
-          fetchUsageUpdate();
-        }}
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible' && isAutoRefreshEnabled) {
+        if (Date.now() - lastUsageFetchTs >= 30000) fetchUsageUpdate();
         autoRefreshCountdown = AUTO_REFRESH_SECONDS;
-      }}
-    }});
+      }
+    });
 
-    function openConfigModal() {{
-      const cfg = data.config || {{}};
-      const bufVal = cfg.min_buffer_pct !== undefined ? cfg.min_buffer_pct : 5.0;
-      const isAuto = cfg.auto_relay !== false;
-      const fallback = cfg.on_no_target || 'pause';
+    // =========================================
+    // Bootstrap
+    // =========================================
+    window.addEventListener('DOMContentLoaded', () => {
+      updateStaticTexts();
+      createSpringSlider(document.getElementById('heatmap-range-selector'), val => setHeatmapRange(val))?.syncToValue(currentHeatmapRange, true);
+      createSpringSlider(document.getElementById('dimension-selector'), val => setTrendDimension(val))?.syncToValue(currentTrendDimension, true);
+      createSpringSlider(document.getElementById('scale-selector'), val => setTrendScale(val))?.syncToValue(currentTrendScale, true);
+      createSpringSlider(document.getElementById('trend-range-selector'), val => setTrendRange(val))?.syncToValue(currentTrendRange, true);
+      createSpringSlider(document.getElementById('slider-theme-tri'), val => setThemePreference(val))?.syncToValue(getCurrentStoredScheme() || 'light dark', true);
 
-      document.getElementById('cfg-buffer-slider').value = bufVal;
-      document.getElementById('cfg-buffer-display').innerText = `${{parseFloat(bufVal).toFixed(1)}}%`;
-      document.getElementById('cfg-auto-relay-checkbox').checked = isAuto;
-      document.getElementById('cfg-fallback-select').value = fallback;
-      document.getElementById('cfg-save-toast').style.display = 'none';
-
-      document.getElementById('config-modal').style.display = 'flex';
-    }}
-
-    function closeConfigModal() {{
-      document.getElementById('config-modal').style.display = 'none';
-    }}
-
-    function updateBufferSlider(val) {{
-      document.getElementById('cfg-buffer-display').innerText = `${{parseFloat(val).toFixed(1)}}%`;
-    }}
-
-    async function saveDashboardConfig() {{
-      const bufVal = parseFloat(document.getElementById('cfg-buffer-slider').value);
-      const isAuto = document.getElementById('cfg-auto-relay-checkbox').checked;
-      const fallback = document.getElementById('cfg-fallback-select').value;
-      const btn = document.getElementById('btn-cfg-save');
-
-      btn.disabled = true;
-      btn.innerText = t('saving');
-
-      try {{
-        const resp = await fetch('/api/config', {{
-          method: 'POST',
-          headers: {{ 'Content-Type': 'application/json' }},
-          body: JSON.stringify({{
-            min_buffer_pct: bufVal,
-            auto_relay: isAuto,
-            on_no_target: fallback
-          }})
-        }});
-        const res = await resp.json();
-        if (res.success) {{
-          data.config = res.config;
-          // Refresh usage to update UI with latest usability ratings under new buffer threshold
-          await fetchUsageUpdate();
-          const toast = document.getElementById('cfg-save-toast');
-          if (toast) {{
-            toast.innerText = t('configSavedToast');
-            toast.style.display = 'block';
-          }}
-          setTimeout(() => {{
-            closeConfigModal();
-          }}, 1200);
-        }} else {{
-          alert('保存失败: ' + (res.error || '未知错误'));
-        }}
-      }} catch (e) {{
-        alert('请求失败: ' + e);
-      }} finally {{
-        btn.disabled = false;
-        btn.innerText = t('btnSaveConfig');
-      }}
-    }}
-
-    function openPolicyModal() {{
-      document.getElementById('policy-modal').style.display = 'flex';
-    }}
-
-    function closePolicyModal() {{
-      document.getElementById('policy-modal').style.display = 'none';
-    }}
-
-
-    window.onload = async () => {{
-      // 1. Immediately render using embedded snapshot data so UI is instantly visible (0ms)
+      applyThemeUI();
       initDashboard();
       updateCountdowns();
+      syncAllSlidersInstant();
       setInterval(updateCountdowns, 1000);
       startAutoRefresh();
 
-      // 2. Background fetch fresh data to reconcile if newer
-      try {{
-        const resp = await fetch('/api/usage', {{ cache: 'no-store' }});
-        if (resp.ok) {{
-          const freshData = await resp.json();
-          Object.assign(data, freshData);
-          updateStaticTexts();
-          initDashboard();
-          updateCountdowns();
-        }}
-      }} catch(e) {{ /* fallback to embedded snapshot data */ }}
-    }};
+      // Background reconcile live data when served over HTTP
+      if (window.location.protocol === 'http:' || window.location.protocol === 'https:') {
+        fetchUsageUpdate();
+      }
+    });
   </script>
-
-  <!-- Quota Relay Handover Modal -->
-  <div id="relay-modal" class="modal-overlay" onclick="if(event.target === this) closeRelayModal()">
-    <div class="modal-card">
-      <div class="modal-header">
-        <div class="modal-title">
-          <span>🚀</span>
-          <span id="txt-relay-modal-title">会话流量/算力接力</span>
-        </div>
-        <button class="modal-close-btn" onclick="closeRelayModal()">&times;</button>
-      </div>
-
-      <div style="margin-bottom: 1.25rem; font-size: 0.8125rem;">
-        <div style="margin-bottom: 0.5rem; display: flex; gap: 0.5rem;">
-          <span style="color: var(--text-muted);" id="lbl-relay-from">源账号:</span>
-          <strong id="modal-relay-from-text" style="color: var(--accent-blue);">--</strong>
-        </div>
-        <div style="display: flex; gap: 0.5rem; align-items: center;">
-          <span style="color: var(--text-muted); flex-shrink: 0;" id="lbl-relay-convo">接力会话:</span>
-          <span id="modal-relay-convo-text" class="mono" style="color: #fff; word-break: break-all;">--</span>
-          <select id="modal-relay-convo-select" class="mono" onchange="onRelayConvoSelectChange(this.value)" style="display: none; flex: 1; min-width: 0; padding: 0.35rem 0.5rem; border-radius: 6px; background: #0f172a; color: #f8fafc; border: 1px solid rgba(56, 189, 248, 0.4); font-size: 0.75rem;"></select>
-        </div>
-      </div>
-
-      <div style="font-size: 0.75rem; font-weight: 700; color: #cbd5e1; margin-bottom: 0.5rem;" id="lbl-relay-target">
-        选择接力目标账号:
-      </div>
-      <div id="modal-relay-candidates-list" style="max-height: 220px; overflow-y: auto; margin-bottom: 1rem;">
-        <!-- Injected by JS -->
-      </div>
-
-      <!-- High-tech Relay Beam Animation -->
-      <div id="relay-anim-container" class="relay-anim-container">
-        <div class="relay-anim-flex">
-          <div class="relay-node relay-node-src">
-            <div class="relay-node-badge" id="relay-anim-src-icon">🏃</div>
-            <div class="relay-node-name" id="relay-anim-src-name">--</div>
-            <div class="relay-node-sub" id="relay-anim-src-sub">交出现场</div>
-          </div>
-          <div class="relay-beam-wrapper">
-            <div class="relay-beam-track">
-              <div class="relay-beam-progress" id="relay-beam-progress"></div>
-              <div class="relay-beam-spark" id="relay-beam-spark">⚡</div>
-            </div>
-            <div class="relay-beam-msg" id="relay-beam-msg">准备接力传输...</div>
-          </div>
-          <div class="relay-node relay-node-dst" id="relay-node-dst">
-            <div class="relay-node-badge" id="relay-anim-dst-icon">🎯</div>
-            <div class="relay-node-name" id="relay-anim-dst-name">--</div>
-            <div class="relay-node-sub" id="relay-anim-dst-sub">等待接棒</div>
-          </div>
-        </div>
-      </div>
-
-      <div id="relay-result-box" style="display: none; margin-bottom: 1rem;">
-        <div style="padding: 0.75rem; background: rgba(16, 185, 129, 0.1); border: 1px solid rgba(16, 185, 129, 0.3); border-radius: 8px; font-size: 0.75rem; color: var(--accent-green); margin-bottom: 0.5rem;" id="relay-status-msg">
-          ✓ 接力成功！
-        </div>
-        <div class="relay-cmd-box" id="relay-cmd-container">
-          <span id="relay-cmd-text" class="mono"></span>
-          <button class="btn-copy-cmd" onclick="copyRelayCmd()" id="btn-copy-text">复制</button>
-        </div>
-      </div>
-
-      <div style="display: flex; justify-content: flex-end; gap: 0.75rem; margin-top: 1.25rem;">
-        <button class="btn" onclick="closeRelayModal()" id="btn-relay-cancel">关闭</button>
-        <button class="btn btn-primary" id="btn-relay-submit" onclick="executeRelay()">⚡ 确认接力</button>
-      </div>
-    </div>
-  </div>
-
-  <!-- Settings & Buffer Modal -->
-  <div id="config-modal" class="modal-overlay" onclick="if(event.target === this) closeConfigModal()">
-    <div class="modal-card" style="max-width: 520px;">
-      <div class="modal-header">
-        <div class="modal-title">
-          <span>⚙️</span>
-          <span id="txt-config-modal-title">策略与接管设置</span>
-        </div>
-        <button class="modal-close-btn" onclick="closeConfigModal()">&times;</button>
-      </div>
-
-      <!-- 1. Buffer pct slider -->
-      <div style="margin-bottom: 1.5rem;">
-        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.5rem;">
-          <label style="font-weight: 700; color: #fff; font-size: 0.875rem;" id="lbl-cfg-buffer">5H 配额保底余量比例</label>
-          <span id="cfg-buffer-display" class="mono" style="color: var(--accent-cyan); font-weight: 800; font-size: 1.125rem;">5.0%</span>
-        </div>
-        <input type="range" id="cfg-buffer-slider" min="0" max="50" step="0.5" value="5.0" style="width: 100%; accent-color: var(--accent-cyan); cursor: pointer;" oninput="updateBufferSlider(this.value)">
-        <p style="font-size: 0.75rem; color: var(--text-muted); margin-top: 0.35rem;" id="desc-cfg-buffer">
-          当账号 5H 剩余配额低于此阈值时，自动触发接力迁移或保护性挂起，防止把当前账号额度完全打光。
-        </p>
-      </div>
-
-      <!-- 2. Auto Relay switch -->
-      <div style="margin-bottom: 1.5rem; padding: 1rem; background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.08); border-radius: 10px;">
-        <div style="display: flex; justify-content: space-between; align-items: center;">
-          <div>
-            <div style="font-weight: 700; color: #fff; font-size: 0.875rem;" id="lbl-cfg-auto-relay">自动接管开关 (Auto Takeover)</div>
-            <div style="font-size: 0.75rem; color: var(--text-muted); margin-top: 0.25rem;" id="desc-cfg-auto-relay">
-              开启时额度不足自动迁移至其他可用账号；关闭时仅温和暂停现场，不自动切换账号。
-            </div>
-          </div>
-          <label class="switch" style="margin-left: 1rem; flex-shrink: 0;">
-            <input type="checkbox" id="cfg-auto-relay-checkbox" checked>
-            <span class="toggle-slider"></span>
-          </label>
-        </div>
-      </div>
-
-      <!-- 3. Fallback action -->
-      <div style="margin-bottom: 1.5rem;">
-        <label style="font-weight: 700; color: #fff; font-size: 0.875rem; display: block; margin-bottom: 0.5rem;" id="lbl-cfg-fallback">无替代账号可用时策略</label>
-        <select id="cfg-fallback-select" style="width: 100%; padding: 0.6rem 0.75rem; background: #020617; border: 1px solid rgba(255,255,255,0.15); border-radius: 8px; color: #fff; font-size: 0.8125rem;">
-          <option value="pause" id="opt-pause">挂起倒计时等待（推荐，等账号配额刷新自动唤醒）</option>
-          <option value="burn_buffer" id="opt-burn">继续消耗保底余量（直至 0% 彻底耗尽）</option>
-        </select>
-      </div>
-
-      <!-- Save Toast -->
-      <div id="cfg-save-toast" style="display: none; padding: 0.6rem; background: rgba(16,185,129,0.15); border: 1px solid var(--accent-green); border-radius: 8px; color: var(--accent-green); font-size: 0.75rem; margin-bottom: 1rem; text-align: center;">
-        ✓ 设置已保存并在所有终端实时生效！
-      </div>
-
-      <div style="display: flex; justify-content: flex-end; gap: 0.75rem;">
-        <button class="btn" onclick="closeConfigModal()" id="btn-cfg-cancel">取消</button>
-        <button class="btn btn-primary" onclick="saveDashboardConfig()" id="btn-cfg-save">💾 保存设置</button>
-      </div>
-    </div>
-  </div>
-
-  <!-- Policy Guide & Flowchart Modal -->
-  <div id="policy-modal" class="modal-overlay" onclick="if(event.target === this) closePolicyModal()">
-    <div class="modal-card modal-lg">
-      <div class="modal-header">
-        <div class="modal-title">
-          <span>📖</span>
-          <span id="txt-policy-modal-title">多账号接管策略与生命周期流程图</span>
-        </div>
-        <button class="modal-close-btn" onclick="closePolicyModal()">&times;</button>
-      </div>
-
-      <div style="font-size: 0.8125rem; color: var(--text-muted); margin-bottom: 1rem; line-height: 1.5;">
-        agy-multi 采用“保底余量守护 + 温和存盘迁移 + 智能挂起唤醒 + 防并发主动退场”全生命周期策略，确保多账号无缝切换与任务连续性。
-      </div>
-
-      <div class="policy-flow">
-        <!-- Phase 1 -->
-        <div class="policy-card">
-          <div class="policy-card-header">
-            <span class="policy-badge badge-p1">Phase 1</span>
-            <span class="policy-title">会话启动与就绪选优 (Launch & Readiness Check)</span>
-          </div>
-          <div class="policy-desc">
-            启动会话时自动检测当前账号的 5H 剩余配额与周配额：
-            <ul>
-              <li><strong>5H 配额 &gt; 保底阈值</strong>：直接以该账号启动 Antigravity 会话。</li>
-              <li><strong>5H 配额 &le; 保底阈值</strong>：
-                <ul>
-                  <li><strong>开启自动接管</strong>：智能推荐并无感切换至配额最高且空闲（无运行进程）的账号启动。</li>
-                  <li><strong>关闭自动接管</strong>：停止切换，提示额度触碰保底并进入当前账号保护性挂起。</li>
-                </ul>
-              </li>
-            </ul>
-          </div>
-        </div>
-
-        <div class="policy-arrow">↓</div>
-
-        <!-- Phase 2 -->
-        <div class="policy-card">
-          <div class="policy-card-header">
-            <span class="policy-badge badge-p2">Phase 2</span>
-            <span class="policy-title">运行期后台静默守护 (Runtime Watchdog Monitoring)</span>
-          </div>
-          <div class="policy-desc">
-            会话运行期间，后台守护线程以 10 秒为周期静默监听官方 Quota API：
-            <ul>
-              <li><strong>余量充裕</strong>：静默伴随，终端前台完全无干扰。</li>
-              <li><strong>触碰保底</strong>（例如余量 &le; 5%）：守护线程介入，向前台发送一次温和中断信号（<code>SIGINT</code>），触发 Antigravity CLI 正常结算当前轮次回合，安全存盘。</li>
-            </ul>
-          </div>
-        </div>
-
-        <div class="policy-arrow">↓</div>
-
-        <!-- Phase 3 -->
-        <div class="policy-card">
-          <div class="policy-card-header">
-            <span class="policy-badge badge-p3">Phase 3</span>
-            <span class="policy-title">温和存盘与事务级接力 (Graceful Save & SQLite WAL Backup)</span>
-          </div>
-          <div class="policy-desc">
-            前台 CLI 退出并恢复标准终端模式后，执行接力迁移：
-            <ul>
-              <li><strong>开启自动接管</strong>：
-                <ul>
-                  <li>通过 SQLite Online Backup API 对会话数据库（<code>conversations/&lt;cid&gt;.db</code>）进行事务级热备份，WAL 零损坏。</li>
-                  <li>同步 <code>conversation_summaries.db</code> 会话元数据与 <code>brain/&lt;cid&gt;</code> 记忆/工件现场。</li>
-                  <li>原地唤起目标账号 <code>agy --conversation &lt;cid&gt;</code>，实现<strong>无缝就地接续</strong>！</li>
-                </ul>
-              </li>
-              <li><strong>关闭自动接管</strong>：不寻找新账号，保留当前会话现场，直接进入安全挂起等待。</li>
-            </ul>
-          </div>
-        </div>
-
-        <div class="policy-arrow">↓</div>
-
-        <!-- Phase 4 -->
-        <div class="policy-card">
-          <div class="policy-card-header">
-            <span class="policy-badge badge-p4">Phase 4</span>
-            <span class="policy-title">保护性挂起与动态唤醒 (Suspend & Smart Auto-Wakeup)</span>
-          </div>
-          <div class="policy-desc">
-            当暂无可用空闲账号时，任务进入静默倒计时挂起，无需按 Ctrl+C：
-            <ul>
-              <li><strong>动态就绪监听</strong>：每 5 秒轮询，若有其他账号完成任务变为空闲且配额充足，立即自动唤醒接管！</li>
-              <li><strong>配额刷新唤醒</strong>：倒计时归零时（最早解冻账号配额释放），自动唤醒并重新拉起任务。</li>
-            </ul>
-          </div>
-        </div>
-
-        <div class="policy-arrow">↓</div>
-
-        <!-- Phase 5 -->
-        <div class="policy-card">
-          <div class="policy-card-header">
-            <span class="policy-badge badge-p5">Phase 5</span>
-            <span class="policy-title">并发防护与主动退场 (Anti-Conflict & Safe Auto-Exit)</span>
-          </div>
-          <div class="policy-desc">
-            防止外部接管后原挂起进程几小时后唤醒造成“脑裂双跑”：
-            <ul>
-              <li>挂起等待轮询期间，实时扫描系统底层进程与文件描述符（FD）。</li>
-              <li>一旦检测到当前会话已在其他终端或账号中运行，本挂起进程<strong>立即自动安全退出（退出码 0）</strong>，彻底杜绝额度恢复后的冲突重试！</li>
-            </ul>
-          </div>
-        </div>
-      </div>
-
-      <div style="display: flex; justify-content: flex-end; margin-top: 1.25rem;">
-        <button class="btn btn-primary" onclick="closePolicyModal()">了解并关闭</button>
-      </div>
-    </div>
-  </div>
 </body>
 </html>
 """
-    return html
-
 
 def save_html_dashboard(manager, output_file: Optional[Path] = None) -> Path:
     """Collects usage and writes the HTML dashboard to file."""

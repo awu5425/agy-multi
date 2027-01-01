@@ -543,10 +543,10 @@ def test_granular_model_quotas_render_and_groups_synthesis():
     }
 
     html = render_html_dashboard(mock_data)
-    assert "models-container" in html
-    assert "model-quota-block" in html
-    assert "model-capsules" in html
-    assert "capsule-meter" in html
+    assert "dual-gauges" in html
+    assert "gauge-pool" in html
+    assert "arc-outer" in html
+    assert "arc-inner" in html
     assert "Gemini 4 Argon" in html
     assert "Gemini 3.8 Flash" in html
     assert "Claude Models (Opus 5.5 / Sonnet 5.5)" in html
@@ -2407,6 +2407,98 @@ def test_pro_tier_2026_12_helium_shared_pool(tmp_path, monkeypatch):
     assert g_model["remainingWkPct"] == 22.0
     assert g_model["tagDescription"] == live_desc
     assert "argon" not in res["groups"]
+
+
+def test_dashboard_liquid_glass_dual_theme_and_semi_arcs():
+    """Verify dual-theme tokens, concentric semi-arcs, spring sliders, dialog accessibility,
+    motion hygiene, and </script> JSON escaping in render_html_dashboard()."""
+    import re
+    import shutil
+    import subprocess
+    import tempfile
+    from pathlib import Path
+    from agy_multi.usage import render_html_dashboard
+
+    evil_title = "demo </script><script>alert(1)</script>"
+    html = render_html_dashboard({
+        "generated_at": "2027-01-01 20:00:00",
+        "config": {"min_buffer_pct": 5.0, "auto_relay": True, "on_no_target": "pause"},
+        "accounts": [
+            {
+                "id": "1",
+                "name": "main",
+                "email": "main@example.com",
+                "auth": {"is_valid": True},
+                "active_pids": [1001],
+                "usability": {"code": "READY", "label": "● 可用", "is_usable": True},
+                "stats_5h": {"requests": 1, "total_tokens": 100},
+                "stats_7d": {"requests": 2, "total_tokens": 200},
+                "stats_all": {"requests": 3, "total_tokens": 300},
+                "daily_stats": {},
+                "conversations": [
+                    {
+                        "id": "cid-xss-check",
+                        "title": evil_title,
+                        "last_modified": "2027-01-01T20:00:00",
+                        "requests": 1,
+                        "total_tokens": 100,
+                    }
+                ],
+            }
+        ],
+        "totals": {
+            "stats_5h": {"requests": 1, "total_tokens": 100},
+            "stats_7d": {"requests": 2, "total_tokens": 200},
+            "stats_all": {"requests": 3, "total_tokens": 300},
+        },
+    })
+
+    # Dual theme & FOUC script separation
+    assert '<meta name="color-scheme" content="light dark">' in html
+    assert "light-dark(" in html
+    assert '<script id="theme-init">' in html
+
+    # Liquid glass semi-arc gauges, spring sliders, morphing spline, top-layer dialogs
+    for token in (
+        "dual-gauges",
+        "gauge-pool",
+        "arc-outer",
+        "arc-inner",
+        "arc-buffer-tick",
+        "createSpringSlider",
+        "monotoneSplinePath",
+        'closedby="any"',
+        "canTransitionDisplay",
+        "closeTopLayer",
+    ):
+        assert token in html
+
+    # CSS motion hygiene
+    style_match = re.search(r"<style>(.*?)</style>", html, re.DOTALL)
+    assert style_match
+    style = style_match.group(1)
+    assert not re.search(r"transition\s*:\s*all\b", style)
+    assert not re.search(r"\bease-in\b(?!-out)", style)
+    assert not re.search(r"scale\(\s*0\s*\)", style)
+
+    # </script> escaping prevents breaking out of embedded JSON data script
+    assert "demo </script>" not in html
+    assert r"demo <\/script>" in html
+
+    all_scripts = re.findall(r"<script[^>]*>(.*?)</script>", html, re.DOTALL)
+    assert len(all_scripts) == 2
+    node_bin = shutil.which("node")
+    if node_bin:
+        for idx, script_content in enumerate(all_scripts):
+            with tempfile.NamedTemporaryFile("w", suffix=".js", encoding="utf-8", delete=False) as tf:
+                tf.write(script_content)
+                tf_path = tf.name
+            try:
+                chk = subprocess.run([node_bin, "--check", tf_path], capture_output=True, text=True)
+                assert chk.returncode == 0, f"Script block {idx} syntax error:\n{chk.stderr}"
+            finally:
+                Path(tf_path).unlink(missing_ok=True)
+
 
 
 
