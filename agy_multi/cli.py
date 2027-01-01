@@ -1648,10 +1648,19 @@ def cmd_peer(manager: ProfileManager, args: argparse.Namespace) -> int:
                     f'"{runner_exe}" -c '
                     '"import sys; from agy_multi.cli import main; sys.argv=[\'agy-multi\',\'peer\',\'push\']; main()"'
                 )
+                if interval_min == 1440:
+                    sc_args = ["/SC", "DAILY", "/MO", "1"]
+                    cadence_label = "daily"
+                elif interval_min % 60 == 0:
+                    hours = interval_min // 60
+                    sc_args = ["/SC", "HOURLY", "/MO", str(hours)]
+                    cadence_label = f"every {hours}h"
+                else:
+                    sc_args = ["/SC", "MINUTE", "/MO", str(interval_min)]
+                    cadence_label = f"every {interval_min} min"
                 proc = _subprocess.run(
                     [
-                        "schtasks", "/Create", "/F", "/SC", "MINUTE",
-                        "/MO", str(interval_min),
+                        "schtasks", "/Create", "/F", *sc_args,
                         "/TN", "agy-multi-peer-push",
                         "/TR", tr_cmd,
                     ],
@@ -1659,13 +1668,19 @@ def cmd_peer(manager: ProfileManager, args: argparse.Namespace) -> int:
                     text=True,
                 )
                 if proc.returncode == 0:
-                    print(f"{GREEN}✓ Installed Windows scheduled task 'agy-multi-peer-push' (every {interval_min} min, silent).{RESET}")
+                    print(f"{GREEN}✓ Installed Windows scheduled task 'agy-multi-peer-push' ({cadence_label}, silent).{RESET}")
                 else:
                     print(f"{RED}Error installing scheduled task: {proc.stderr or proc.stdout}{RESET}")
                     return 1
             else:
+                if interval_min < 60:
+                    cron_expr = f"*/{interval_min} * * * *"
+                elif interval_min == 1440:
+                    cron_expr = "0 0 * * *"
+                else:
+                    cron_expr = f"0 */{max(1, round(interval_min / 60))} * * *"
                 cron_line = (
-                    f"*/{interval_min} * * * * {sys.executable} -c "
+                    f"{cron_expr} {sys.executable} -c "
                     "\"import sys; from agy_multi.cli import main; sys.argv=['agy-multi','peer','push']; main()\" "
                     ">/dev/null 2>&1"
                 )
@@ -1949,7 +1964,7 @@ def main():
     p_peer_push.add_argument("--token", default=None, help="Hub API Bearer token (saved with 0600 permissions when --save is set)")
     p_peer_push.add_argument("--timeout", type=float, default=None, help="HTTP push timeout in seconds (default: 10.0)")
     p_peer_push.add_argument("--save", action="store_true", help="Save push target to ~/.gemini-profiles/push_target.json (0600)")
-    p_peer_push.add_argument("--install-schedule", nargs="?", const=15, type=int, default=None, help="Install a periodic push schedule in minutes (default: 15, range: 5-1440)")
+    p_peer_push.add_argument("--install-schedule", nargs="?", const=360, type=int, default=None, help="Install a periodic push schedule in minutes (default: 360 = 6h, range: 5-1440)")
 
     # Parse known args so trailing args can be forwarded to agy in `run` and `relay`
     if len(sys.argv) > 1 and sys.argv[1] == "run":

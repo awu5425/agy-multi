@@ -636,6 +636,19 @@ def test_peer_push_ingest_and_fresh_push_skips_pull(tmp_path, monkeypatch):
         assert hub_secret not in json.dumps(combined)
         html = render_html_dashboard(combined)
         assert hub_secret not in html
+
+        # 6h pull TTL + 7h push online TTL (5h-old push stays online without dialing dead pull URL)
+        from agy_multi.usage import _REMOTE_PULL_TTL, _REMOTE_PUSH_ONLINE_TTL
+        assert _REMOTE_PULL_TTL == 21600.0
+        assert _REMOTE_PUSH_ONLINE_TTL == 25200.0
+        later_view = pull_remote_peer(
+            hub_mgr.list_remote_peers(include_tokens=True)[0],
+            hub_mgr.get_remote_cache_dir(),
+            current_ts=float(now_ts + 5 * 3600),
+            force=True,
+        )
+        assert later_view["status"] == "online"
+        assert later_view["stale"] is False
     finally:
         hub_srv.shutdown()
         hub_srv.server_close()

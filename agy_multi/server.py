@@ -708,11 +708,11 @@ class UsageDashboardHandler(BaseHTTPRequestHandler):
 
 def _start_peer_sync_thread(mgr: ProfileManager, stop_event: threading.Event) -> Optional[threading.Thread]:
     """Start a gentle background pull loop for enabled HTTP(S) peers."""
-    raw_interval = os.environ.get("AGY_MULTI_PEER_SYNC_INTERVAL", "600").strip()
+    raw_interval = os.environ.get("AGY_MULTI_PEER_SYNC_INTERVAL", "21600").strip()
     try:
         interval_sec = int(raw_interval)
     except (ValueError, TypeError):
-        interval_sec = 600
+        interval_sec = 21600
     if interval_sec <= 0:
         return None
 

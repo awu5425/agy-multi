@@ -375,8 +375,8 @@ _CONVO_DB_CACHE_LOCK = threading.Lock()
 _CONVO_DB_CACHE: Dict[str, tuple[tuple[int, int, int, int], list]] = {}
 
 # In-memory TTL cache for remote peer pulls (avoids hammering peers on rapid dashboard polls)
-_REMOTE_PULL_TTL = 300.0  # seconds (5 min)
-_REMOTE_PUSH_ONLINE_TTL = 1200.0  # seconds (20 min; keeps 15-min scheduled pushes online)
+_REMOTE_PULL_TTL = 21600.0  # seconds (6 hours; manual sync bypasses TTL)
+_REMOTE_PUSH_ONLINE_TTL = 25200.0  # seconds (7 hours; 6h schedule + 1h grace)
 _REMOTE_PEER_MEM_LOCK = threading.Lock()
 _REMOTE_PEER_MEM_CACHE: Dict[str, tuple[float, Dict[str, Any]]] = {}
 
