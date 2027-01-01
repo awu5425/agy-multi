@@ -269,3 +269,17 @@ def test_read_json_body_malformed_and_size_limit():
     h3.rfile = io.BytesIO(b"")
     with pytest.raises(ValueError, match="Request body too large"):
         h3._read_json_body()
+
+
+@pytest.mark.parametrize("subcmd", ["config", "relay"])
+def test_cli_min_buffer_help_escapes_percent(subcmd, monkeypatch, capsys):
+    import sys
+    from agy_multi import cli
+
+    monkeypatch.setattr(sys, "argv", ["agy-multi", subcmd, "--help"])
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main()
+    assert exc_info.value.code == 0
+    out = capsys.readouterr().out
+    assert "--min-buffer" in out
+    assert "5%" in out

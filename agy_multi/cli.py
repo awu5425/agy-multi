@@ -1787,7 +1787,7 @@ def main():
 
     # config
     p_config = subparsers.add_parser("config", help="View or modify global configuration (e.g. reserve quota buffer)")
-    p_config.add_argument("--min-buffer", type=float, help="Set minimum quota buffer percentage (e.g. 5 for 5%)")
+    p_config.add_argument("--min-buffer", type=float, help="Set minimum quota buffer percentage (e.g. 5 for 5%%)")
     p_config.add_argument("--auto-relay", dest="auto_relay", action="store_true", default=None, help="Enable automatic quota takeover")
     p_config.add_argument("--no-auto-relay", dest="auto_relay", action="store_false", help="Disable automatic quota takeover and stop background quota polling")
     p_config.add_argument("--on-no-target", choices=["pause", "burn_buffer"], help="Set fallback policy when no relay target is available")
@@ -1799,7 +1799,7 @@ def main():
     p_relay.add_argument("--to", dest="to_profile", help="Target profile ID or name (default: auto-select best candidate)")
     p_relay.add_argument("--no-exec", action="store_true", help="Sync conversation session without launching agy")
     p_relay.add_argument("--list-candidates", action="store_true", help="List eligible target profiles and their quota scores")
-    p_relay.add_argument("--min-buffer", type=float, help="Override minimum quota buffer percentage for this relay (e.g. 5 for 5%)")
+    p_relay.add_argument("--min-buffer", type=float, help="Override minimum quota buffer percentage for this relay (e.g. 5 for 5%%)")
 
     # creds / auth-helper
     p_creds = subparsers.add_parser("creds", help="Inspect or auto-discover OAuth client credentials for 24/7 background token refresh")

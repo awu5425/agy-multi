@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.0] - 2027-01-01
+
+### Added
+- **Liquid Glass 双主题看板升级与同心半圆弧双池配额仪表盘**:
+  - [usage.py](agy_multi/usage.py)、[tests/test_usage.py](tests/test_usage.py)：引入暖白浅色 / 深色双主题（`light-dark()` + 跟随系统三段切换）、同心半圆弧双池（Gemini / Other）配额表盘与可调缓冲刻度、弹性分段滑块、单调样条趋势图、原生 `<dialog>` 顶层抽屉/弹窗与 `</script>` XSS 安全转义，并通过前端 JS `node --check` 与静态布局回归测试。
+
+### Fixed
+- **修复 `agy-multi config / relay --min-buffer` 帮助文本未转义 `%` 导致 `--help` 崩溃的缺陷**:
+  - [cli.py](agy_multi/cli.py)、[tests/test_audit_fixes.py](tests/test_audit_fixes.py)：将 `config`（line 1790）与 `relay`（line 1802）的 `--min-buffer` help 字符串中的 `5%` 转义为 `5%%`，消除 Python 3.12 `--help` 及 Python 3.14 解析器构造阶段的 `ValueError`，并新增参数化回归测试 `test_cli_min_buffer_help_escapes_percent`。
+
 ## [1.7.0] - 2026-12-20
 
 ### Added

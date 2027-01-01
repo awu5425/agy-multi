@@ -7,10 +7,10 @@ GitHub：`https://github.com/awu5425/agy-multi.git`（ops 单向同步副本）
 同步范围与状态：Hub 已存在 `main`、`hub-private-auth` 及截至 `v1.6.2` 的版本标签；GitHub 同步本轮未核验，由 ops 确认，不能从 Hub push 成功推断。
 项目文件区：交付物按 ops 指定的项目投递区存放。应用凭据由 ops 授权；secrets 目录、授权名单和实际分发状态本轮未核验。
 共用规则：Hub `_collab.git`《项目接力约定》v1.7（已核对规则仓 commit `4a2e50f`；之后有新指令先核对最新规则）。
-当前负责人 / 状态 / 更新时间：`Antigravity`（`antigravity@legion`） · Liquid Glass 双主题看板升级已通过 Linux 全量验证并合入 `main`（未打新版本 tag） · 2027-01-01 21:16 CST (UTC+8)。
-本棒工作台 / 工作分支 / 基准 commit：Windows 本机 `legion` / `main`（fast-forward 合入 `feat/dashboard-liquid-glass` `271b09a`） / `6a25b35509ddf6d38538823530f53b66348ef2dc`。
-文件清单及验证记录：改动 `agy_multi/usage.py` 与 `tests/test_usage.py`；本机定向单测/Ruff/浏览器 QA 通过，Hub Linux（`@namowen` 任务 `#17`）Py3.12 全量 `pytest -v`（161/161）、双 Ruff 及 `gitleaks` 全部 exit 0。
-- `发布基线 commit`：`271b09a000e9cd6aa5c685efcace7ad0a626b9db`（合入 `main`，未打新版本 tag）
+当前负责人 / 状态 / 更新时间：`五仁` · `v1.8.0` 已在 `main` 发布并推送至 Hub 与 GitHub Release（Liquid Glass 双主题看板升级 + CLI `--min-buffer` `%` 转义修复），并合入 `hub-private-auth` 部署至 Hub 看板 · 2027-01-01 23:35 CST (UTC+8)。
+本棒工作台 / 工作分支 / 基准 commit：Hub Linux / `main`（基于 `69eb86ed`） / `6a25b35509ddf6d38538823530f53b66348ef2dc`。
+文件清单及验证记录：改动 `agy_multi/cli.py`、`agy_multi/__init__.py`、`pyproject.toml`、`CHANGELOG.md`、`HANDOFF.md`、`tests/test_audit_fixes.py`（合入 `271b09a` 的 `agy_multi/usage.py` 与 `tests/test_usage.py`）；Linux Py3.12 全量 `pytest -v`（163/163）、双 Ruff 与 `gitleaks` 全部通过。
+- `发布基线 commit`：`v1.8.0`（合入 `main` 并打标签）
 - `回滚基线 commit`：`6a25b35509ddf6d38538823530f53b66348ef2dc`
 - `配置/数据库变更`：否
 
@@ -23,6 +23,7 @@ GitHub：`https://github.com/awu5425/agy-multi.git`（ops 单向同步副本）
 - **本地开发入口**：`agy-multi --help` 可确认 CLI；需要看板时使用独立本地环境和显式 `--host 127.0.0.1 --port <空闲端口>`，不触碰 Hub 的常驻服务。
 - **配置如何加载**：项目根 `.env` 不会自动加载。源码默认读取 `~/.config/agy-multi/env`，不存在时回退 `oauth.env`；既有进程环境值优先。模板只是变量清单，真实配置由 ops 经授权注入或放到实际支持的位置。CLI 的 host/port 应显式传参，不能假设模板值一定覆盖 CLI 默认值。
 - **最近验证**：
+  - 2027-01-01（发布 `v1.8.0`：Liquid Glass 双主题看板升级 + CLI `--min-buffer` help `%` 转义修复）：基准 `69eb86ed95ef5ea99c8f36b219138c4b5d983f51`（回滚基线 `6a25b35509ddf6d38538823530f53b66348ef2dc`），Linux / Python 3.12.3，`.venv` 隔离环境；修改 `agy_multi/cli.py`（line 1790 & 1802 `"5%"` → `"5%%"`）、`tests/test_audit_fixes.py`（新增 `test_cli_min_buffer_help_escapes_percent`）、`agy_multi/__init__.py`、`pyproject.toml`、`CHANGELOG.md` 与 `HANDOFF.md`。`pytest -v` **`163 passed / 0 failed`（exit 0）**，两条 CI 同等 Ruff 规则均 `All checks passed`（exit 0），`agy-multi config --help` / `relay --help` 均 exit 0。
   - 2027-01-01（Liquid Glass 双主题看板升级，`feat/dashboard-liquid-glass` → `main`）：基准 `6a25b35509ddf6d38538823530f53b66348ef2dc`，目标 `271b09a000e9cd6aa5c685efcace7ad0a626b9db`；仅改动 `agy_multi/usage.py` 与 `tests/test_usage.py`（未改 `pyproject.toml` / `CHANGELOG.md` / 版本 tag）。
     - **本机 Windows（Python 3.12.10）**：`python -X utf8 -m pytest tests/test_usage.py tests/test_remote_peers.py tests/test_server.py -v` **`46 passed`**；全量 `158 passed, 1 skipped, 2 failed`（仅 2 条基线既有 Windows `tests/test_runner.py` 失败）；两条 Ruff 检查（`uvx ruff check`）均 exit 0；静态快照实机浏览器 QA（`1440×900` 深色/暖黄浅色/全 EN 零残留中文/曲线无 `NaN`/抽屉弹窗及移动端 `390×844` 无溢出）全过。
     - **Hub Linux 隔离验证（`@namowen` 任务 `#17`）**：Python 3.12 全量 `pytest -v` **`161 passed / 0 failed`（exit 0，20.80s）**，含 `node --check` / `node -e` 的 10 个测试函数全过；两条 CI 同等 Ruff 规则均 `All checks passed`（exit 0）；`gitleaks detect --log-opts 6a25b355..271b09a0` **`no leaks found`（exit 0）**。附带非阻塞发现：Py3.14.9 下 `agy_multi/cli.py:1790` `--min-buffer` help 字符串 `"5%"` 未转义为 `"5%%"`（`v1.2.0` `ab4b63a` 引入，main 基线同样复现，后续单独修复）。
@@ -68,6 +69,7 @@ GitHub：`https://github.com/awu5425/agy-multi.git`（ops 单向同步副本）
 | **v1.6.1** | ✅ 已发布 | Gemini 模型周配额 (Weekly Quota) 识别修复、Dashboard 连接中断异常捕获、前端 JS 静态校验及单测覆盖 |
 | **v1.6.2** | ✅ 已发布 | 接入官方 CLI `/usage` 独立提取 `Gemini 4 Argon` 周限额、`agy-multi usage` 默认 Argon 列、并发与 30s 缓存 |
 | **v1.7.0** | ✅ 已发布 | 支持 `Gemini Helium` 模型归类与趋势图配色/排序，修复 Free 仅周额无虚假 Claude/5H；整合 `agy-multi remove`、标题统一、根会话/presence-lock 防误切、配额退避熔断与 `auto_relay=False` 零轮询防风控 |
+| **v1.8.0** | ✅ 已发布 | Liquid Glass 双主题看板升级（暖白浅色/深色、同心半圆弧双池配额仪表盘、弹性滑块、单调样条趋势图、原生 `<dialog>` 弹窗及 XSS 转义）与 CLI `config`/`relay --min-buffer` help `%` 转义修复 |
 | **Hub 接入** | ✅ 已就绪 | 根目录完成入库规范对齐：补充 `.gitignore`、`.env.example`、规则仓标准引用与交接文件标准化 |
 
 ---
